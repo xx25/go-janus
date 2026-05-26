@@ -104,8 +104,7 @@ func main() {
 	}
 
 	sess := janus.NewSession(conn, h, &janus.Config{
-		Originator:  true,
-		Use32BitCRC: true,
+		Originator: true, // we initiated the connection
 	})
 
 	if err := sess.Run(context.Background()); err != nil {
@@ -167,11 +166,11 @@ Resume offsets must lie in `[0, 0x7FFFFFFE]` (Janus wire format limitation — t
 | `EffectiveBaud`   | 0                      | Link speed for timer/blocksize formulas; 0 = fast link            |
 | `MaxBlockSize`    | 2048                   | Maximum data block (`BUFMAX`)                                     |
 | `MinBlockSize`    | 128                    | Minimum block after RPOS backoff                                  |
-| `Use32BitCRC`     | true                   | Advertise `JCAP_CRC32`                                            |
+| `DisableCRC32`    | false (CRC-32 on)      | Opt out of `JCAP_CRC32` advertisement (CRC-32 is on by default)   |
 | `SupportFreq`     | false                  | Advertise `JCAP_FREQ` (file requests)                             |
-| `Timeout`         | `max(10s, 40960/baud)` | TX ack wait                                                       |
+| `Timeout`         | `max(10s, 40960/baud)` | TX retransmit timer for FNAMEPKT / last BLKPKT ack waits          |
 | `BrainDead`       | 120s                   | Inactivity watchdog (hard abort)                                  |
-| `MaxRetries`      | 10                     | Max RPOS retries before abort                                     |
+| `MaxRetries`      | 10                     | Consecutive TX retransmits before failing a file with `ErrMaxRetries` |
 | `MaxFileSize`     | `0x7FFFFFFE`           | Maximum file size on wire (~2 GiB)                                |
 | `Closer`          | nil                    | Optional `io.Closer` used to unblock the reader on shutdown       |
 
