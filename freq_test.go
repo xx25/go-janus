@@ -1617,3 +1617,89 @@ func TestFreqDeferredBeforePeerHalt(t *testing.T) {
 		t.Errorf("ResolveRequest called %d times despite peer HALT, want 0", resolveCount)
 	}
 }
+
+func TestFreqOutgoingCapsAreEffective(t *testing.T) {
+	// Outgoing FREQPKT must carry the negotiated caps, not the raw
+	// local set. With a peer that advertises JCAP_FREQ but not
+	// JCAP_CRC32, our FREQ should have caps == JCAP_FREQ (not
+	// JCAP_CRC32|JCAP_FREQ). And the W1.3 retransmit on peer EOB
+	// retransmit must be byte-identical to the original FREQ.
+	inj := newFreqInjector(t)
+	defer inj.close()
+
+	h := newFreqTestHandler()
+	h.requestQueue = []string{"want.bin"}
+
+	cfg := &Config{
+		Timeout:     200 * time.Millisecond,
+		BrainDead:   5 * time.Second,
+		SupportFreq: true,
+	}
+	sess := NewSession(inj.sessConn, h, cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	wait := runSessionAlone(t, sess, ctx)
+
+	// Wait for TX's own EOB FNAMEPKT first so we know TX is parked.
+	_, since := inj.waitForSince(t, 2*time.Second, 0, packetFNAME)
+
+	// Inject a peer EOB FNAMEPKT that advertises only JCAP_FREQ —
+	// crucially, NO JCAP_CRC32 — so the negotiated effective caps
+	// shrink to JCAP_FREQ.
+	peerCaps := JCAP_FREQ
+	inj.inject(t, packetFNAME, FnamePkt{Caps: peerCaps}.marshal(), frame16)
+
+	// RX should respond with a FREQPKT for "want.bin".
+	freq1, since := inj.waitForSince(t, 2*time.Second, since, packetFREQ)
+	parsed1, err := parseFreqPkt(freq1.payload)
+	if err != nil {
+		t.Fatalf("parse FREQ #1: %v", err)
+	}
+	if parsed1.Name != "want.bin" {
+		t.Errorf("FREQ #1 Name = %q, want want.bin", parsed1.Name)
+	}
+	if parsed1.Caps != JCAP_FREQ {
+		t.Errorf("FREQ #1 Caps = %#x, want %#x (must be effective caps, not raw local)", parsed1.Caps, JCAP_FREQ)
+	}
+
+	// Re-inject the same peer EOB to simulate the peer's EOB
+	// retransmit (our FNACK / FREQ may have been lost on their side).
+	// W1.3 must re-emit the SAME FREQPKT byte-identically — no fresh
+	// NextRequest, and crucially caps == pendingReqCaps not a
+	// freshly-recomputed effectiveCaps.
+	inj.inject(t, packetFNAME, FnamePkt{Caps: peerCaps}.marshal(), frame16)
+
+	freq2, since := inj.waitForSince(t, 2*time.Second, since, packetFREQ)
+	parsed2, err := parseFreqPkt(freq2.payload)
+	if err != nil {
+		t.Fatalf("parse FREQ #2: %v", err)
+	}
+	if parsed2.Name != parsed1.Name || parsed2.Caps != parsed1.Caps {
+		t.Errorf("retransmit FREQ {%q,%#x} != original {%q,%#x} — W1.3 must be byte-identical",
+			parsed2.Name, parsed2.Caps, parsed1.Name, parsed1.Caps)
+	}
+
+	h.mu.Lock()
+	if h.requestCalls != 1 {
+		t.Errorf("NextRequest calls = %d, want 1 (retransmit must not advance the queue)", h.requestCalls)
+	}
+	h.mu.Unlock()
+
+	// Wind down cleanly: peer NAKs the request, we ack, peer FNACKs
+	// our EOB, HALT exchange.
+	inj.inject(t, packetFREQNAK, nil, frame16)
+	_, since = inj.waitForSince(t, 2*time.Second, since, packetFRNAKACK)
+	// After FRNAKACK, our RX is still in rrcvFname. The peer would
+	// normally send another EOB; do so. With NextRequest now returning
+	// "", RX falls into noFreq and sends FNACK(0)→rdone.
+	inj.inject(t, packetFNAME, FnamePkt{Caps: peerCaps}.marshal(), frame16)
+	_, since = inj.waitForSince(t, 2*time.Second, since, packetFNACK)
+	// FNACK for our EOB → TX → xdone → grace → HALT.
+	inj.inject(t, packetFNACK, FnackPkt{Offset: 0, Caps: peerCaps}.marshal(), frame16)
+	_, since = inj.waitForSince(t, 3*time.Second, since, packetHALT)
+	inj.inject(t, packetHALTACK, nil, frame16)
+
+	if err := wait(); err != nil {
+		t.Errorf("Run err = %v, want nil", err)
+	}
+}

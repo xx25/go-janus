@@ -36,12 +36,16 @@ type rxWorker struct {
 
 	// FREQ-originator state. pendingReqName is the filename we most
 	// recently sent via FREQPKT; empty when no request is in flight.
+	// pendingReqCaps is the caps byte we transmitted with that FREQ —
+	// stored so the W1.3 retransmit path can re-emit the same FREQPKT
+	// byte-identically, even if the negotiated caps later change.
 	// See PLAN-FREQ.md W1/W4/W5. The library does NOT call
 	// FreqHandler.NextRequest again until the in-flight request is
 	// resolved (W5: peer sent a non-EOB FNAMEPKT) or denied (W4: peer
 	// sent FREQNAKPKT). Peer-EOB-driven retransmits are handled
 	// internally and never trigger NextRequest.
 	pendingReqName string
+	pendingReqCaps byte
 }
 
 func newRxWorker(s *Session) *rxWorker {
@@ -159,6 +163,7 @@ func (rx *rxWorker) handleFname(pkt packet) error {
 	// because we can't be sure the incoming file is the answer.
 	if rx.pendingReqName != "" {
 		rx.pendingReqName = ""
+		rx.pendingReqCaps = 0
 	}
 
 	info := FileInfo{
@@ -344,24 +349,30 @@ func (rx *rxWorker) handleEOBFname() error {
 	}
 
 	// W1.3 — peer retransmitted EOB before we saw FREQNAK or a non-EOB
-	// FNAMEPKT. Re-emit the same FREQPKT byte-identically; do not
-	// advance the caller's queue.
+	// FNAMEPKT. Re-emit the same FREQPKT byte-identically (same name,
+	// same caps) so the peer's TX dedup recognises it as the same
+	// logical request; do not advance the caller's queue.
 	if rx.pendingReqName != "" {
 		return rx.sess.write(packetFREQ, FreqPkt{
 			Name: rx.pendingReqName,
-			Caps: rx.sess.config.localCaps(),
+			Caps: rx.pendingReqCaps,
 		}.marshal())
 	}
 
-	// W1.4 — ask the caller for the next request name.
+	// W1.4 — ask the caller for the next request name. The caps byte
+	// on the FREQPKT is the negotiated/effective set, not raw local
+	// support — FREQPKT replaces the EOB FNACKPKT and the peer will
+	// observePeerCaps() against it, so advertising bits the peer
+	// didn't ack would back-update its shared caps incorrectly.
 	name := freqHandler.NextRequest()
 	if name == "" {
 		return noFreq()
 	}
 	rx.pendingReqName = name
+	rx.pendingReqCaps = rx.sess.effectiveCaps()
 	return rx.sess.write(packetFREQ, FreqPkt{
 		Name: name,
-		Caps: rx.sess.config.localCaps(),
+		Caps: rx.pendingReqCaps,
 	}.marshal())
 	// state stays rrcvFname — peer will either FREQNAK (W4) or send a
 	// non-EOB FNAMEPKT (W5).
@@ -379,6 +390,7 @@ func (rx *rxWorker) handleFreqNak() error {
 	}
 	denied := rx.pendingReqName
 	rx.pendingReqName = ""
+	rx.pendingReqCaps = 0
 	if fh, ok := rx.sess.handler.(FreqHandler); ok {
 		fh.RequestDenied(denied)
 	}
