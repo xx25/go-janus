@@ -12,7 +12,7 @@ JANUS was originally written by Rick Huebner at Bit Bucket Software for Opus Jan
 - CRC-16 (default) and CRC-32 with capability negotiation via `JCAP_CRC32`
 - Adaptive block sizing with Janus overdrive (up to 2048 bytes)
 - Resume (crash recovery) via FNACKPKT offset, up to the Janus wire limit (`0x7FFFFFFE`)
-- File requests (FREQ) — optional, advertised via `JCAP_FREQ`
+- File requests (FREQ) — fully implemented via the optional `FreqHandler` interface, advertised via `JCAP_FREQ`
 - DLE-escape transport encoding (XON/XOFF safe, CR-after-`@` Telenet-safe)
 - Answerer-side TX inhibit after 5 consecutive RPOS to break full-duplex livelock on noisy links
 - Interoperable with qico, BinkleyTerm XE, and Ravel
@@ -167,7 +167,7 @@ Resume offsets must lie in `[0, 0x7FFFFFFE]` (Janus wire format limitation — t
 | `MaxBlockSize`    | 2048                   | Maximum data block (`BUFMAX`)                                     |
 | `MinBlockSize`    | 128                    | Minimum block after RPOS backoff                                  |
 | `DisableCRC32`    | false (CRC-32 on)      | Opt out of `JCAP_CRC32` advertisement (CRC-32 is on by default)   |
-| `SupportFreq`     | false                  | Advertise `JCAP_FREQ` (file requests)                             |
+| `SupportFreq`     | false                  | Advertise `JCAP_FREQ` and enable the `FreqHandler` interface (see *File requests* below) |
 | `Timeout`         | `max(10s, 40960/baud)` | TX retransmit timer for FNAMEPKT / last BLKPKT ack waits          |
 | `BrainDead`       | 120s                   | Inactivity watchdog (hard abort)                                  |
 | `MaxRetries`      | 10                     | Consecutive TX retransmits before failing a file with `ErrMaxRetries` |
@@ -191,6 +191,22 @@ Once `Run` enters its main loop, the session takes ownership of the transport fo
 | `ErrFileTooLarge`                | `FileCompleted`: outgoing offer > MaxFileSize |
 | `ErrResumeOutOfRange`            | `FileCompleted`: resume offset out of range   |
 | `ErrHandlerContract`             | `FileCompleted`: handler returned `(nil, _, nil)` |
+| `ErrFreqHandlerRequired`         | `Run` startup: `Config.SupportFreq=true` but the handler does not implement `FreqHandler` |
+| `ErrMaxRetries`                  | `FileCompleted` or `Run`: retransmit budget exhausted |
+
+### File requests (FREQ)
+
+To originate file requests or serve incoming ones, set `Config.SupportFreq=true` and implement `FreqHandler` in addition to `FileHandler`. The library queries `NextRequest()` to obtain the next filename to ask the peer for, calls `ResolveRequest(name)` when the peer sends `FREQPKT`, and fires `RequestDenied(name)` when the peer responds with `FREQNAKPKT`. A successful response arrives as ordinary `AcceptFile` invocations — the protocol carries no wire-level marker to correlate which incoming file satisfies which request, so peer-side renames (e.g. `FILES` → `files.bbs`) are normal.
+
+```go
+type FreqHandler interface {
+    NextRequest() string
+    ResolveRequest(name string) []*FileOffer
+    RequestDenied(name string)
+}
+```
+
+If `SupportFreq=true` but the handler does not also implement `FreqHandler`, `Run` returns `ErrFreqHandlerRequired` at startup.
 
 ## Security
 

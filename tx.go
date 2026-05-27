@@ -16,8 +16,17 @@ const (
 	xrcvFnack
 	xsendBlk
 	xrcvEofAck
+	xsendFreqNak
+	xrcvFrnakAck
 	xdone
 )
+
+// maxDeferredFreqs caps the deferred-FREQ queue. The peer's RX has no FREQ
+// retry timer, so we don't strictly lose anything by overflowing — but a
+// peer that floods FREQs while we're sending blocks shouldn't be allowed to
+// grow this slice unbounded. Drop-oldest on overflow keeps the most recent
+// request, which is what the peer will eventually re-emit anyway.
+const maxDeferredFreqs = 4
 
 // txWorker drives the TX half of the session.
 type txWorker struct {
@@ -56,6 +65,32 @@ type txWorker struct {
 	lastBlkPayload   []byte
 	fnackRetries     int
 	eofackRetries    int
+
+	// FREQ state — see PLAN-FREQ.md.
+	//
+	// pendingOffers holds offers produced by handler.ResolveRequest in
+	// response to inbound FREQs; doSendFname pops the head before
+	// touching handler.NextFile.
+	//
+	// deferredFreqs holds parsed FREQ packets that arrived while the
+	// state/offer guard rejected them (state ∉ {xrcvFnack, xdone} or
+	// tx.offer != nil); doSendFname drains them via serveFreq before
+	// touching pendingOffers / NextFile.
+	//
+	// lastFreqName tracks the most-recently-processed FREQ name for
+	// duplicate suppression. Cleared each time TX emits an end-of-batch
+	// FNAMEPKT.
+	//
+	// normalBatchExhausted goes true the first time NextFile returns nil.
+	// Once true, NextFile is never called again; the only way to send a
+	// non-EOB FNAMEPKT is via pendingOffers (FREQ-resolved files).
+	//
+	// frnakAckRetries counts consecutive xrcvFrnakAck timeouts.
+	pendingOffers        []*FileOffer
+	deferredFreqs        []FreqPkt
+	lastFreqName         string
+	normalBatchExhausted bool
+	frnakAckRetries      int
 }
 
 func newTxWorker(s *Session) *txWorker {
@@ -89,18 +124,30 @@ func newTxWorker(s *Session) *txWorker {
 	}
 }
 
-// run drives the TX state machine until it reaches xdone or the session
-// aborts.
+// run drives the TX state machine until the session aborts. With FREQ
+// support, xdone is no longer a terminal state — it is an idle wait that
+// an incoming FREQ can resurrect into xsendFname / xsendFreqNak.
+// Goroutine exit happens only via ctx cancellation or session abort.
 func (tx *txWorker) run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			// If we were in xdone we need to clear the gate so the
+			// shutdown machinery doesn't latch us into a state we
+			// can never satisfy from a cancelled context.
+			if tx.state == xdone {
+				tx.sess.setTxBatchDone(false)
+			}
 			return ctx.Err()
 		case <-tx.sess.abortCh:
+			if tx.state == xdone {
+				tx.sess.setTxBatchDone(false)
+			}
 			return nil
 		default:
 		}
 
+		prevState := tx.state
 		var err error
 		switch tx.state {
 		case xsendFname:
@@ -111,39 +158,135 @@ func (tx *txWorker) run(ctx context.Context) error {
 			err = tx.doSendBlk(ctx)
 		case xrcvEofAck:
 			err = tx.doRecvEofAck(ctx)
+		case xsendFreqNak:
+			err = tx.doSendFreqNak(ctx)
+		case xrcvFrnakAck:
+			err = tx.doRecvFrnakAck(ctx)
 		case xdone:
-			tx.sess.markTxDone()
-			return nil
+			err = tx.doIdleWait(ctx)
 		}
 		if err != nil {
+			// If we leave xdone with an error, clear the gate.
+			if prevState == xdone {
+				tx.sess.setTxBatchDone(false)
+			}
 			return err
+		}
+
+		// Track entry / exit transitions for the EOB grace gate.
+		switch {
+		case prevState != xdone && tx.state == xdone:
+			tx.sess.setTxBatchDone(true)
+		case prevState == xdone && tx.state != xdone:
+			tx.sess.setTxBatchDone(false)
 		}
 	}
 }
 
-// doSendFname picks the next file (or end-of-batch sentinel) and sends the
-// FNAMEPKT.
+// doIdleWait is the xdone state's behaviour. TX has nothing more to send
+// for the moment but may be resurrected by an incoming FREQ. Block on
+// txPktCh / ctx.Done / abortCh; on FREQ, route through onFreqPkt which
+// may transition state to xsendFname or xsendFreqNak.
+func (tx *txWorker) doIdleWait(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-tx.sess.abortCh:
+		return nil
+	case pkt, ok := <-tx.sess.txPktCh:
+		if !ok {
+			return nil
+		}
+		if pkt.typ == packetFREQ {
+			tx.onFreqPkt(pkt.payload)
+		}
+		// Any other packet type in xdone is stale (the batch is
+		// finished) — drop it silently.
+		return nil
+	}
+}
+
+// doSendFname is the TX state entered between files. New ordering with FREQ:
+//
+//  1. Drain deferredFreqs via serveFreq. The drain context is xsendFname
+//     with tx.offer == nil — equivalent to a guard-pass — so calling
+//     serveFreq directly (not onFreqPkt) is safe. serveFreq may flip
+//     state to xsendFreqNak or, on success, leave us at xsendFname with
+//     pendingOffers populated. A false return means serveFreq dropped the
+//     FREQ because the session is halting; bail immediately rather than
+//     fall through to pendingOffers / NextFile / EOB.
+//  2. If state moved off xsendFname, return; next run() iteration handles
+//     the new state.
+//  3. If pendingOffers is non-empty, pop one and send its FNAMEPKT.
+//  4. If the normal batch hasn't been exhausted, call NextFile. Non-nil →
+//     send FNAMEPKT. Nil → mark normalBatchExhausted and fall through.
+//  5. Emit the end-of-batch FNAMEPKT, clear lastFreqName.
 func (tx *txWorker) doSendFname(_ context.Context) error {
-	tx.offer = tx.sess.handler.NextFile()
 	tx.fnackRetries = 0
 
-	// End-of-batch sentinel.
-	if tx.offer == nil {
-		eob := FnamePkt{Caps: tx.sess.config.localCaps()}
-		tx.lastFnamePayload = eob.marshal()
-		if err := tx.sess.write(packetFNAME, tx.lastFnamePayload); err != nil {
-			return err
+	// (1) Drain any deferred FREQs first.
+	for len(tx.deferredFreqs) > 0 && tx.state == xsendFname {
+		freq := tx.deferredFreqs[0]
+		tx.deferredFreqs = tx.deferredFreqs[1:]
+		if !tx.serveFreq(freq) {
+			// Session is halting — stop before emitting anything.
+			return nil
 		}
-		tx.state = xrcvFnack
+	}
+
+	// (2) Did a drained FREQ flip the state?
+	if tx.state != xsendFname {
 		return nil
 	}
 
-	// Local-side size validation before we ever touch the wire.
+	// (3) FREQ-resolved offers come first so the requester doesn't
+	// have to wait through the rest of our normal batch.
+	if len(tx.pendingOffers) > 0 {
+		next := tx.pendingOffers[0]
+		tx.pendingOffers = tx.pendingOffers[1:]
+		return tx.sendOfferFname(next)
+	}
+
+	// (4) Normal-batch offer, if the caller still has any.
+	if !tx.normalBatchExhausted {
+		offer := tx.sess.handler.NextFile()
+		if offer != nil {
+			return tx.sendOfferFname(offer)
+		}
+		tx.normalBatchExhausted = true
+	}
+
+	// (5) Nothing left — emit the end-of-batch sentinel.
+	tx.offer = nil
+	tx.lastFreqName = "" // new EOB is the only legitimate trigger for a fresh peer FREQ
+	eob := FnamePkt{Caps: tx.sess.config.localCaps()}
+	tx.lastFnamePayload = eob.marshal()
+	if err := tx.sess.write(packetFNAME, tx.lastFnamePayload); err != nil {
+		return err
+	}
+	tx.state = xrcvFnack
+	return nil
+}
+
+// sendOfferFname prepares per-file state for offer and sends its FNAMEPKT.
+// Locally fails the offer with ErrFileTooLarge / ErrHandlerContract if the
+// pre-wire validation rejects it; state stays at xsendFname so the loop
+// picks the next offer (from pendingOffers or NextFile).
+func (tx *txWorker) sendOfferFname(offer *FileOffer) error {
+	tx.offer = offer
+
+	// Defence in depth — ResolveRequest validates too, but NextFile
+	// callers haven't been through that filter.
 	if tx.offer.Size < 0 || tx.offer.Size > tx.sess.config.MaxFileSize {
 		tx.info = offerToInfo(tx.offer)
 		tx.sess.handler.FileCompleted(tx.info, 0, ErrFileTooLarge)
 		tx.offer = nil
-		// Stay in xsendFname; loop picks the next offer.
+		return nil
+	}
+	if tx.offer.Reader == nil {
+		tx.info = offerToInfo(tx.offer)
+		tx.sess.handler.FileCompleted(tx.info, 0, ErrHandlerContract)
+		tx.offer = nil
 		return nil
 	}
 
@@ -268,6 +411,14 @@ func (tx *txWorker) doRecvFnack(ctx context.Context) error {
 		tx.goodBlks = 0
 		tx.goodNeeded = defaultGoodNeeded
 		tx.state = xsendBlk
+		return nil
+
+	case packetFREQ:
+		// Peer sent FREQPKT while we were waiting for FNACK. If we sent
+		// an EOB (tx.offer == nil) this is a guard-pass and is normally
+		// served right here; if we sent a real file's FNAMEPKT this is
+		// deferred. onFreqPkt picks the right path.
+		tx.onFreqPkt(pkt.payload)
 		return nil
 
 	case packetHALT, packetHALTACK:
@@ -415,6 +566,12 @@ func (tx *txWorker) doRecvEofAck(ctx context.Context) error {
 		// Stale FNACK from a previous file — ignore.
 		return nil
 
+	case packetFREQ:
+		// State/offer guard will fail (tx.offer != nil), so this is
+		// deferred and processed on the next xsendFname entry.
+		tx.onFreqPkt(pkt.payload)
+		return nil
+
 	default:
 		return nil
 	}
@@ -451,6 +608,12 @@ func (tx *txWorker) handleAsyncPkt(pkt packet) error {
 			tx.offer = nil
 			tx.state = xsendFname
 		}
+		return nil
+	case packetFREQ:
+		// Mid-block (or inhibited-state) FREQ. State/offer guard
+		// always fails here (state == xsendBlk or tx.offer != nil), so
+		// onFreqPkt will defer it.
+		tx.onFreqPkt(pkt.payload)
 		return nil
 	default:
 		return nil
@@ -518,6 +681,213 @@ func (tx *txWorker) handleRpos(pkt packet) error {
 		tx.state = xsendBlk
 	}
 	return nil
+}
+
+// doSendFreqNak emits FREQNAKPKT and transitions to xrcvFrnakAck. Called
+// repeatedly during a retransmit handshake — each entry re-emits the same
+// payload. frnakAckRetries is bumped in doRecvFrnakAck on timeout, then we
+// re-enter here.
+func (tx *txWorker) doSendFreqNak(_ context.Context) error {
+	if err := tx.sess.write(packetFREQNAK, nil); err != nil {
+		return err
+	}
+	tx.state = xrcvFrnakAck
+	return nil
+}
+
+// doRecvFrnakAck waits for FRNAKACKPKT. On timeout we increment
+// frnakAckRetries and re-enter xsendFreqNak (which re-emits the FREQNAK);
+// after MaxRetries the session aborts with ErrMaxRetries. FREQ packets
+// arriving here are routed through onFreqPkt — typically deferred because
+// the state/offer guard fails (state == xrcvFrnakAck).
+func (tx *txWorker) doRecvFrnakAck(ctx context.Context) error {
+	pkt, got, err := tx.recvPacketTimeout(ctx, tx.sess.config.Timeout)
+	if err != nil {
+		return err
+	}
+	if !got {
+		tx.frnakAckRetries++
+		if tx.frnakAckRetries > tx.sess.config.MaxRetries {
+			// Session-fatal — same terminal behaviour as
+			// doRecvFnack / doRecvEofAck retry exhaustion. The
+			// request belongs to the peer, not us, so there is no
+			// per-request callback to fire.
+			return ErrMaxRetries
+		}
+		tx.state = xsendFreqNak
+		return nil
+	}
+
+	switch pkt.typ {
+	case packetFRNAKACK:
+		tx.frnakAckRetries = 0
+		tx.state = xsendFname
+		return nil
+
+	case packetFREQ:
+		tx.onFreqPkt(pkt.payload)
+		return nil
+
+	case packetHALT, packetHALTACK:
+		// Session-level — dispatcher manages shutdown.
+		return nil
+
+	default:
+		// Spurious packet — ignore and keep waiting (the timer is
+		// rearmed on the next loop iteration).
+		return nil
+	}
+}
+
+// onFreqPkt is the entry point for FREQPKT packets pulled off txPktCh. It
+// parses the payload, observes peer caps unconditionally (FREQ may be the
+// first packet that carries them), then applies the state/offer guard.
+// On a guard-pass it calls serveFreq; on a guard-fail it appends to
+// deferredFreqs for later drain by doSendFname.
+//
+// Step 1 is an atomic combined halt-check + (when in xdone) grace-cancel
+// done under a single doneMu acquisition. The halt check is unconditional
+// (covers FREQs queued in txPktCh before HALT was claimed locally or
+// observed from the peer, regardless of TX state). The grace cancel is
+// conditional on state==xdone because grace is only ever armed there —
+// it covers the specific race where a FREQ was queued in txPktCh before
+// TX entered xdone, so dispatch's atomic clear was a no-op (txBatchDone
+// was false at the time), and then TX entered xdone and armed grace with
+// the FREQ still sitting in the channel.
+//
+// At the end of the function we *restore* txBatchDone if state stayed at
+// xdone (the FREQ didn't actually resurrect TX — parse-errored, deferred,
+// deduped, or empty-name-NAK'd straight back to xdone). This keeps the
+// grace-arm path eligible for re-firing.
+func (tx *txWorker) onFreqPkt(payload []byte) {
+	// (1) Atomic halt-check + (xdone-only) grace cancel.
+	tx.sess.doneMu.Lock()
+	if tx.sess.haltInit || tx.sess.peerHalted {
+		tx.sess.doneMu.Unlock()
+		return
+	}
+	if tx.state == xdone {
+		tx.sess.setTxBatchDoneLocked(false)
+	}
+	tx.sess.doneMu.Unlock()
+
+	startedAtXdone := tx.state == xdone
+
+	freq, err := parseFreqPkt(payload)
+	if err != nil {
+		// Malformed FREQ — drop. Restore txBatchDone if needed.
+		if startedAtXdone && tx.state == xdone {
+			tx.sess.setTxBatchDone(true)
+		}
+		return
+	}
+
+	// (2) Caps observation must happen before any dedup / guard
+	// rejection so the peer's caps stay current even when the request
+	// itself is dropped.
+	tx.sess.observePeerCaps(freq.Caps)
+
+	// (3) State/offer guard.
+	guardPass := (tx.state == xrcvFnack || tx.state == xdone) && tx.offer == nil
+	if !guardPass {
+		if len(tx.deferredFreqs) >= maxDeferredFreqs {
+			tx.deferredFreqs = tx.deferredFreqs[1:]
+		}
+		tx.deferredFreqs = append(tx.deferredFreqs, freq)
+		// Defer didn't move state. Restore if needed.
+		if startedAtXdone && tx.state == xdone {
+			tx.sess.setTxBatchDone(true)
+		}
+		return
+	}
+
+	// (4) Common processing path. serveFreq may flip state.
+	tx.serveFreq(freq)
+
+	// (5) Restore txBatchDone if the FREQ didn't move us off xdone.
+	if startedAtXdone && tx.state == xdone {
+		tx.sess.setTxBatchDone(true)
+	}
+}
+
+// serveFreq is the common FREQ processing path, invoked both by onFreqPkt
+// (guard-pass case) and by doSendFname's drain of deferredFreqs. It has no
+// state guard: serveFreq trusts its caller to invoke it in a context where
+// state mutation is safe.
+//
+// Returns false only when it dropped because the session is halting
+// (haltInit || peerHalted). True for every other outcome — duplicate drop,
+// empty-name NAK, NAK because handler can't serve, or successful enqueue.
+//
+// The false return lets the deferred-drain loop in doSendFname bail without
+// falling through to pendingOffers / NextFile / EOB emission.
+func (tx *txWorker) serveFreq(freq FreqPkt) bool {
+	// Unconditional halt-drop. Covers the deferred-drain path
+	// specifically: a FREQ deferred while TX was in xsendBlk may still
+	// sit in deferredFreqs when peer-initiated HALT is observed; without
+	// this check we'd call ResolveRequest and enqueue offers after HALT.
+	tx.sess.doneMu.Lock()
+	halting := tx.sess.haltInit || tx.sess.peerHalted
+	tx.sess.doneMu.Unlock()
+	if halting {
+		return false
+	}
+
+	// Empty-name FREQ: malformed. NAK without touching the dedup slot
+	// (an attacker mustn't be able to poison lastFreqName with "").
+	if freq.Name == "" {
+		tx.state = xsendFreqNak
+		return true
+	}
+
+	// Duplicate suppression: peer re-emits the same FREQ on every EOB
+	// they see until we send a new file or NAK. Dedup runs both here
+	// (deferred drain) and via onFreqPkt (inline serve), so a single
+	// implementation covers both call sites.
+	if freq.Name == tx.lastFreqName {
+		return true
+	}
+	tx.lastFreqName = freq.Name
+
+	// Either FREQ wasn't advertised or the handler doesn't implement
+	// FreqHandler — NAK.
+	freqHandler, _ := tx.sess.handler.(FreqHandler)
+	if !tx.sess.config.SupportFreq || freqHandler == nil {
+		tx.state = xsendFreqNak
+		return true
+	}
+
+	offers := freqHandler.ResolveRequest(freq.Name)
+
+	// Pre-validate so we never enqueue offers that would later force
+	// us back here (or, worse, send a new EOB with no real file in
+	// between, causing an infinite FREQ loop on the peer side).
+	validated := offers[:0:0]
+	for _, o := range offers {
+		if o == nil {
+			// Handler-contract violation; no FileOffer to attach
+			// an error to. Drop silently.
+			continue
+		}
+		if o.Size < 0 || o.Size > tx.sess.config.MaxFileSize {
+			tx.sess.handler.FileCompleted(offerToInfo(o), 0, ErrFileTooLarge)
+			continue
+		}
+		if o.Reader == nil {
+			tx.sess.handler.FileCompleted(offerToInfo(o), 0, ErrHandlerContract)
+			continue
+		}
+		validated = append(validated, o)
+	}
+
+	if len(validated) == 0 {
+		tx.state = xsendFreqNak
+		return true
+	}
+
+	tx.pendingOffers = append(tx.pendingOffers, validated...)
+	tx.state = xsendFname
+	return true
 }
 
 func (tx *txWorker) recvPacket(ctx context.Context) (packet, error) {

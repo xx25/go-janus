@@ -21,9 +21,9 @@ type Session struct {
 	closer io.Closer
 
 	// txPktCh carries packets the TX worker cares about
-	// (FNACK / EOFACK / RPOS / FREQNAK / FRNAKACK).
+	// (FNACK / EOFACK / RPOS / FRNAKACK / FREQ).
 	// rxPktCh carries packets the RX worker cares about
-	// (FNAME / BLK / BAD / FREQ).
+	// (FNAME / BLK / BAD / FREQNAK).
 	txPktCh chan packet
 	rxPktCh chan packet
 
@@ -48,11 +48,28 @@ type Session struct {
 
 	// Half-done tracking. Used to decide when to initiate the clean
 	// HALT handshake.
-	doneMu     sync.Mutex
-	txDone     bool
-	rxDone     bool
-	haltInit   bool
-	peerHalted bool
+	//
+	// txBatchDone is "TX has nothing more to send right now" — gets
+	// flipped on whenever TX enters xdone and back off whenever an
+	// incoming FREQ resurrects TX into xsendFname/xsendFreqNak. The
+	// pair (txBatchDone && rxBatchDone) is what arms the EOB grace
+	// timer; only after the grace timer fires uncancelled does the
+	// session initiate HALT.
+	//
+	// rxBatchDone is sticky — RX in v1 cannot resurrect (only TX can,
+	// via FREQ). Once markRxDone is called, rxBatchDone stays true.
+	//
+	// eobGraceTimer is non-nil iff a grace timer is currently armed.
+	// eobGraceGen is incremented under doneMu on every arm AND every
+	// cancel, so a fired timer callback can tell whether it was
+	// superseded — see onGraceFire.
+	doneMu        sync.Mutex
+	txBatchDone   bool
+	rxBatchDone   bool
+	haltInit      bool
+	peerHalted    bool
+	eobGraceTimer *time.Timer
+	eobGraceGen   uint64
 
 	// Watchdog timer (brain_dead) — reset only on TX successful XSENDBLK
 	// or RX good BLKPKT at expected offset (qico janus.c:166, 228).
@@ -94,6 +111,15 @@ func (s *Session) Run(ctx context.Context) error {
 		return ErrTransportNotClosable
 	}
 
+	// SupportFreq requires the handler to also implement FreqHandler.
+	// Refuse before any I/O so the caller is not left with a half-set-up
+	// session.
+	if s.config.SupportFreq {
+		if _, ok := s.handler.(FreqHandler); !ok {
+			return ErrFreqHandlerRequired
+		}
+	}
+
 	s.reader = newTransportReader(s.transport)
 	s.writer = newTransportWriter(s.transport)
 	s.txPktCh = make(chan packet, 64)
@@ -117,7 +143,8 @@ func (s *Session) Run(ctx context.Context) error {
 			s.triggerAbort()
 			return
 		}
-		s.markTxDone()
+		// TX exited cleanly — already flipped txBatchDone via its
+		// xdone-entry transition. No marker call needed.
 	}()
 	go func() {
 		defer s.wg.Done()
@@ -158,6 +185,13 @@ func (s *Session) Run(ctx context.Context) error {
 	if s.watchdog != nil {
 		s.watchdog.Stop()
 	}
+	s.doneMu.Lock()
+	if s.eobGraceTimer != nil {
+		s.eobGraceTimer.Stop()
+		s.eobGraceTimer = nil
+		s.eobGraceGen++
+	}
+	s.doneMu.Unlock()
 
 	return s.err
 }
@@ -264,9 +298,24 @@ func (s *Session) dispatch(pkt packet) bool {
 		// Peer acknowledged our HALT — clean shutdown.
 		s.triggerAbort()
 		return false
-	case packetFNAME, packetBLK, packetBAD, packetFREQ:
+	case packetFREQ:
+		// Atomic under doneMu: drop if we are already halting
+		// (initiated locally or by the peer), otherwise cancel any
+		// armed EOB grace timer in the same lock acquisition before
+		// forwarding the FREQ. Splitting the halt check from the
+		// grace cancel would race onGraceFire — see PLAN-FREQ.md
+		// "Dispatch-time grace cancel + post-HALT drop".
+		s.doneMu.Lock()
+		if s.haltInit || s.peerHalted {
+			s.doneMu.Unlock()
+			return true
+		}
+		s.setTxBatchDoneLocked(false)
+		s.doneMu.Unlock()
+		return s.sendOrAbort(s.txPktCh, pkt)
+	case packetFNAME, packetBLK, packetBAD, packetFREQNAK:
 		return s.sendOrAbort(s.rxPktCh, pkt)
-	case packetFNACK, packetEOFACK, packetRPOS, packetFRNAKACK, packetFREQNAK:
+	case packetFNACK, packetEOFACK, packetRPOS, packetFRNAKACK:
 		return s.sendOrAbort(s.txPktCh, pkt)
 	default:
 		// Unknown packet type — log/drop.
@@ -314,50 +363,107 @@ func (s *Session) handlePeerHalt() {
 	s.triggerAbort()
 }
 
-func (s *Session) markTxDone() {
+// setTxBatchDone is the lock-acquiring public wrapper around
+// setTxBatchDoneLocked. Used by callers that do not already hold doneMu —
+// the TX state machine, primarily.
+func (s *Session) setTxBatchDone(v bool) {
 	s.doneMu.Lock()
-	if s.txDone {
-		s.doneMu.Unlock()
-		return
-	}
-	s.txDone = true
-	both := s.rxDone
+	s.setTxBatchDoneLocked(v)
 	s.doneMu.Unlock()
-	if both {
-		s.initiateHalt()
-	}
 }
 
+// setTxBatchDoneLocked flips txBatchDone and refreshes the EOB grace timer.
+// Caller must hold doneMu.
+func (s *Session) setTxBatchDoneLocked(v bool) {
+	if s.txBatchDone == v {
+		return
+	}
+	s.txBatchDone = v
+	s.refreshEOBGraceLocked()
+}
+
+// markRxDone is RX's signal that it has reached rdone. RX in v1 cannot
+// resurrect — only TX does, via FREQ — so rxBatchDone is sticky.
 func (s *Session) markRxDone() {
 	s.doneMu.Lock()
-	if s.rxDone {
-		s.doneMu.Unlock()
+	defer s.doneMu.Unlock()
+	if s.rxBatchDone {
 		return
 	}
-	s.rxDone = true
-	both := s.txDone
-	s.doneMu.Unlock()
-	if both {
-		s.initiateHalt()
+	s.rxBatchDone = true
+	s.refreshEOBGraceLocked()
+}
+
+// bothDone reports whether both halves are currently flagged done. Caller
+// must hold doneMu.
+func (s *Session) bothDone() bool {
+	return s.txBatchDone && s.rxBatchDone
+}
+
+// refreshEOBGraceLocked owns the EOB grace timer arm/cancel policy. Caller
+// must hold doneMu.
+//
+//   - If both halves are done AND no timer is armed AND no HALT is in
+//     flight: arm a fresh timer. eobGraceGen is bumped so any in-flight
+//     callback of a *previous* timer (cancelled then re-armed at the same
+//     address) will see the gen mismatch and bail.
+//   - If both halves are NOT done AND a timer is armed: cancel and bump
+//     gen so an in-flight callback of the cancelled timer bails too.
+//   - If both halves are done but we are already halting (haltInit or
+//     peerHalted), do NOT arm — a fresh grace cycle would just be
+//     discarded by onGraceFire's tryInitiateHaltLocked no-op.
+func (s *Session) refreshEOBGraceLocked() {
+	if s.bothDone() && s.eobGraceTimer == nil && !s.haltInit && !s.peerHalted {
+		s.eobGraceGen++
+		gen := s.eobGraceGen
+		s.eobGraceTimer = time.AfterFunc(s.config.Timeout/4, func() {
+			s.onGraceFire(gen)
+		})
+		return
+	}
+	if !s.bothDone() && s.eobGraceTimer != nil {
+		s.eobGraceGen++
+		s.eobGraceTimer.Stop()
+		s.eobGraceTimer = nil
 	}
 }
 
-// initiateHalt is called once both local halves are done. It sends HALTPKT
-// and arranges for the session to wind down whether or not the peer
-// acknowledges.
-func (s *Session) initiateHalt() {
+// onGraceFire is the grace-timer callback. Does the entire HALT claim
+// under one doneMu acquisition so there is no window where two callers
+// can both observe (bothDone && !haltInit) and both write HALT.
+func (s *Session) onGraceFire(gen uint64) {
 	s.doneMu.Lock()
-	if s.haltInit || s.peerHalted {
+	if gen != s.eobGraceGen {
+		// Stale: this timer was cancelled or superseded between the
+		// fire and our lock acquisition. Bail silently.
 		s.doneMu.Unlock()
 		return
 	}
-	s.haltInit = true
+	s.eobGraceTimer = nil
+	claimed := s.tryInitiateHaltLocked()
 	s.doneMu.Unlock()
+	if claimed {
+		s.sendHaltAndArmFallback()
+	}
+}
 
+// tryInitiateHaltLocked checks the HALT-claim predicate and, if it holds,
+// flips haltInit. Caller must hold doneMu. Returns true iff this caller
+// won the claim and should now do the I/O via sendHaltAndArmFallback.
+func (s *Session) tryInitiateHaltLocked() bool {
+	if !s.bothDone() || s.haltInit || s.peerHalted {
+		return false
+	}
+	s.haltInit = true
+	return true
+}
+
+// sendHaltAndArmFallback writes HALTPKT and arms the existing 2-second
+// post-HALT abort timer. No locking — haltInit was already set under
+// doneMu by the caller (tryInitiateHaltLocked), so no other initiator can
+// race with us.
+func (s *Session) sendHaltAndArmFallback() {
 	_ = s.write(packetHALT, nil)
-
-	// Give the peer a moment to ACK, then close regardless. The reader
-	// will catch HALTACK and trigger abort sooner if it arrives.
 	go func() {
 		t := time.NewTimer(2 * time.Second)
 		defer t.Stop()

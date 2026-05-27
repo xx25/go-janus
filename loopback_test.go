@@ -93,9 +93,10 @@ func (h *testHandler) FileCompleted(info FileInfo, _ int64, err error) {
 }
 
 type bufferWriteCloser struct {
-	h    *testHandler
-	name string
-	buf  []byte
+	h     *testHandler
+	freqH *freqTestHandler // alternative target — see freq_test.go
+	name  string
+	buf   []byte
 }
 
 func (b *bufferWriteCloser) Write(p []byte) (int, error) {
@@ -104,9 +105,16 @@ func (b *bufferWriteCloser) Write(p []byte) (int, error) {
 }
 
 func (b *bufferWriteCloser) Close() error {
-	b.h.mu.Lock()
-	defer b.h.mu.Unlock()
-	b.h.received[b.name] = b.buf
+	if b.h != nil {
+		b.h.mu.Lock()
+		b.h.received[b.name] = b.buf
+		b.h.mu.Unlock()
+	}
+	if b.freqH != nil {
+		b.freqH.mu.Lock()
+		b.freqH.received[b.name] = b.buf
+		b.freqH.mu.Unlock()
+	}
 	return nil
 }
 
@@ -115,10 +123,10 @@ func runBidirectional(t *testing.T, hA, hB *testHandler, cfgA, cfgB *Config) (er
 	connA, connB := net.Pipe()
 
 	if cfgA == nil {
-		cfgA = &Config{DisableCRC32: false, Originator: true, BrainDead: 5 * time.Second}
+		cfgA = &Config{DisableCRC32: false, Originator: true, BrainDead: 5 * time.Second, Timeout: 500 * time.Millisecond}
 	}
 	if cfgB == nil {
-		cfgB = &Config{DisableCRC32: false, Originator: false, BrainDead: 5 * time.Second}
+		cfgB = &Config{DisableCRC32: false, Originator: false, BrainDead: 5 * time.Second, Timeout: 500 * time.Millisecond}
 	}
 
 	sa := NewSession(connA, hA, cfgA)

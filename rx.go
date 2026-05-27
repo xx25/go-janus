@@ -33,6 +33,15 @@ type rxWorker struct {
 	lastRposOffset    uint32
 	lastRposTimestamp uint32
 	haveLastRpos      bool
+
+	// FREQ-originator state. pendingReqName is the filename we most
+	// recently sent via FREQPKT; empty when no request is in flight.
+	// See PLAN-FREQ.md W1/W4/W5. The library does NOT call
+	// FreqHandler.NextRequest again until the in-flight request is
+	// resolved (W5: peer sent a non-EOB FNAMEPKT) or denied (W4: peer
+	// sent FREQNAKPKT). Peer-EOB-driven retransmits are handled
+	// internally and never trigger NextRequest.
+	pendingReqName string
 }
 
 func newRxWorker(s *Session) *rxWorker {
@@ -113,9 +122,8 @@ func (rx *rxWorker) handleInFname(pkt packet) error {
 	switch pkt.typ {
 	case packetFNAME:
 		return rx.handleFname(pkt)
-	case packetFREQ:
-		// FREQ in v1: NAK every request.
-		return rx.sess.write(packetFREQNAK, nil)
+	case packetFREQNAK:
+		return rx.handleFreqNak()
 	default:
 		// BLKPKT / BADPKT / RPOSPKT in this state are stale leftovers
 		// from the previous file. Acknowledge a stale BLKPKT/BADPKT
@@ -140,12 +148,17 @@ func (rx *rxWorker) handleFname(pkt packet) error {
 	rx.sess.observePeerCaps(fn.Caps)
 
 	if fn.Name == "" {
-		// End-of-batch sentinel.
-		if err := rx.sess.write(packetFNACK, FnackPkt{Offset: 0, Caps: rx.sess.effectiveCaps()}.marshal()); err != nil {
-			return err
-		}
-		rx.state = rdone
-		return nil
+		return rx.handleEOBFname()
+	}
+
+	// W5 (non-empty FNAMEPKT after we sent a FREQ): peer is responding,
+	// possibly with the requested file, possibly with a renamed/related
+	// file. The wire has no marker that says "this is the response", so
+	// we can't reliably correlate; just clear pendingReqName so the next
+	// peer EOB triggers a fresh NextRequest call. No callback fires
+	// because we can't be sure the incoming file is the answer.
+	if rx.pendingReqName != "" {
+		rx.pendingReqName = ""
 	}
 
 	info := FileInfo{
@@ -291,6 +304,85 @@ func (rx *rxWorker) handleBlk(pkt packet) error {
 		rx.state = rrcvFname
 	}
 	return nil
+}
+
+// handleEOBFname implements PLAN-FREQ.md W1: the empty-name FNAMEPKT
+// branch. Replaces the unconditional "FNACK(0) → RDONE" of v1 with the
+// FREQ-aware checklist.
+//
+// Order matters — the peer-cap gate must run before any handler
+// invocation so we don't consume the caller's request queue when the
+// peer can't honour FREQs.
+func (rx *rxWorker) handleEOBFname() error {
+	noFreq := func() error {
+		if err := rx.sess.write(packetFNACK, FnackPkt{
+			Offset: 0,
+			Caps:   rx.sess.effectiveCaps(),
+		}.marshal()); err != nil {
+			return err
+		}
+		rx.state = rdone
+		return nil
+	}
+
+	// W1.1 — peer-cap gate.
+	rx.sess.capsMu.RLock()
+	peerCaps := rx.sess.peerCaps
+	rx.sess.capsMu.RUnlock()
+	if peerCaps&JCAP_FREQ == 0 {
+		return noFreq()
+	}
+
+	// W1.2 — local must support FREQ and the handler must implement
+	// FreqHandler. The Run-time precondition guarantees these go
+	// together when SupportFreq=true, but we keep the defensive check
+	// so a misconfigured SupportFreq=false caller never accidentally
+	// issues a FREQ.
+	freqHandler, _ := rx.sess.handler.(FreqHandler)
+	if !rx.sess.config.SupportFreq || freqHandler == nil {
+		return noFreq()
+	}
+
+	// W1.3 — peer retransmitted EOB before we saw FREQNAK or a non-EOB
+	// FNAMEPKT. Re-emit the same FREQPKT byte-identically; do not
+	// advance the caller's queue.
+	if rx.pendingReqName != "" {
+		return rx.sess.write(packetFREQ, FreqPkt{
+			Name: rx.pendingReqName,
+			Caps: rx.sess.config.localCaps(),
+		}.marshal())
+	}
+
+	// W1.4 — ask the caller for the next request name.
+	name := freqHandler.NextRequest()
+	if name == "" {
+		return noFreq()
+	}
+	rx.pendingReqName = name
+	return rx.sess.write(packetFREQ, FreqPkt{
+		Name: name,
+		Caps: rx.sess.config.localCaps(),
+	}.marshal())
+	// state stays rrcvFname — peer will either FREQNAK (W4) or send a
+	// non-EOB FNAMEPKT (W5).
+}
+
+// handleFreqNak implements PLAN-FREQ.md W4: peer denied our request.
+// The library answers FRNAKACKPKT idempotently (the peer's TX
+// xrcvFrnakAck retransmits FREQNAKPKT on FRNAKACK timeout, so our
+// FRNAKACK can arrive after the peer's retry window expired and we may
+// see duplicate FREQNAKPKTs for the same logical denial).
+func (rx *rxWorker) handleFreqNak() error {
+	if rx.pendingReqName == "" {
+		// Duplicate FREQNAK — ack idempotently, no callback.
+		return rx.sess.write(packetFRNAKACK, nil)
+	}
+	denied := rx.pendingReqName
+	rx.pendingReqName = ""
+	if fh, ok := rx.sess.handler.(FreqHandler); ok {
+		fh.RequestDenied(denied)
+	}
+	return rx.sess.write(packetFRNAKACK, nil)
 }
 
 // sendRpos transmits a RPOSPKT for the current expected offset. If we have

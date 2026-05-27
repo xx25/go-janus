@@ -56,6 +56,12 @@ var (
 	// TX-side retransmission of FNAMEPKT or BLKPKT exceeds
 	// Config.MaxRetries with no acknowledgement.
 	ErrMaxRetries = errors.New("janus: retransmit limit exceeded")
+
+	// ErrFreqHandlerRequired is returned by Session.Run at startup when
+	// Config.SupportFreq is true but the supplied FileHandler does not
+	// also implement FreqHandler. Advertising JCAP_FREQ without a way
+	// to satisfy or originate requests is a configuration error.
+	ErrFreqHandlerRequired = errors.New("janus: Config.SupportFreq=true requires the FileHandler to implement FreqHandler")
 )
 
 // FileOffer describes one file the sender wants to push to the peer.
@@ -106,6 +112,39 @@ type FileHandler interface {
 	// FileCompleted is invoked exactly once per file (in either
 	// direction) when the transfer ends. err is nil on success.
 	FileCompleted(info FileInfo, bytesTransferred int64, err error)
+}
+
+// FreqHandler is the optional extension of FileHandler that enables
+// FREQPKT (file-request) support. A FileHandler that also implements
+// FreqHandler will be queried for outgoing requests and asked to resolve
+// incoming ones. Session.Run returns ErrFreqHandlerRequired when
+// Config.SupportFreq is true but the supplied FileHandler does not also
+// implement FreqHandler.
+type FreqHandler interface {
+	// NextRequest returns the next filename the local side wants to
+	// request from the peer, or "" when no more requests are pending.
+	// The call is destructive — the library treats each non-empty return
+	// value as one request attempt and will not call NextRequest again
+	// until that attempt has resolved (peer sent a non-EOB FNAMEPKT in
+	// response) or been denied (peer sent FREQNAKPKT). FREQPKT
+	// retransmits caused by peer EOB retransmits are handled internally
+	// and do NOT trigger additional NextRequest calls.
+	NextRequest() string
+
+	// ResolveRequest is called when the peer sends FREQPKT. Return zero
+	// or more FileOffers to satisfy the request; the library will
+	// transmit each as a regular file in the local TX batch. Returning
+	// a nil or empty slice causes the library to NAK with FREQNAKPKT.
+	// The name argument is the peer's raw request string — wildcard or
+	// magic-alias resolution is the handler's concern.
+	ResolveRequest(name string) []*FileOffer
+
+	// RequestDenied is fired when the peer responds to our outgoing
+	// request with FREQNAKPKT. There is no positive-ack callback:
+	// successful responses arrive as ordinary AcceptFile invocations,
+	// and the protocol provides no wire-level way to correlate which
+	// incoming file (or files) satisfy which request.
+	RequestDenied(name string)
 }
 
 // Config controls Session behaviour. nil is acceptable and selects defaults.
