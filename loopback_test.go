@@ -19,7 +19,23 @@ type testFile struct {
 	data []byte
 }
 
-// testHandler implements FileHandler for both sides of a loopback session.
+// dualHandler is the combined shape most loopback-style tests use: one
+// object implementing both directions' handler interfaces.
+type dualHandler interface {
+	SendHandler
+	RecvHandler
+}
+
+// freqOf extracts the FreqHandler side of a combined test handler,
+// mirroring the pre-split library behaviour of type-asserting the
+// (then-unified) FileHandler.
+func freqOf(h any) FreqHandler {
+	f, _ := h.(FreqHandler)
+	return f
+}
+
+// testHandler implements SendHandler + RecvHandler for both sides of a
+// loopback session.
 type testHandler struct {
 	mu sync.Mutex
 
@@ -129,8 +145,8 @@ func runBidirectional(t *testing.T, hA, hB *testHandler, cfgA, cfgB *Config) (er
 		cfgB = &Config{DisableCRC32: false, Originator: false, BrainDead: 5 * time.Second, Timeout: 500 * time.Millisecond}
 	}
 
-	sa := NewSession(connA, hA, cfgA)
-	sb := NewSession(connB, hB, cfgB)
+	sa := NewSession(connA, hA, hA, nil, cfgA)
+	sb := NewSession(connB, hB, hB, nil, cfgB)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -432,8 +448,8 @@ func TestWorkerErrorAbortsSession(t *testing.T) {
 	hA := newTestHandler([]testFile{{"big.bin", data}})
 	hB := newTestHandler(nil)
 
-	sa := NewSession(connA, hA, &Config{BrainDead: 30 * time.Second})
-	sb := NewSession(wrapped, hB, &Config{BrainDead: 30 * time.Second})
+	sa := NewSession(connA, hA, hA, nil, &Config{BrainDead: 30 * time.Second})
+	sb := NewSession(wrapped, hB, hB, nil, &Config{BrainDead: 30 * time.Second})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -542,8 +558,8 @@ func TestLoopbackDuplicateFnameAfterLostFnack(t *testing.T) {
 		BrainDead: 15 * time.Second,
 	}
 
-	sa := NewSession(connA, hA, cfg)
-	sb := NewSession(droppedB, hB, cfg)
+	sa := NewSession(connA, hA, hA, nil, cfg)
+	sb := NewSession(droppedB, hB, hB, nil, cfg)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -603,8 +619,8 @@ func TestLoopbackMaxRetriesAbortsSession(t *testing.T) {
 		BrainDead:  15 * time.Second,
 	}
 
-	sa := NewSession(connA, hA, cfg)
-	sb := NewSession(droppedB, hB, cfg)
+	sa := NewSession(connA, hA, hA, nil, cfg)
+	sb := NewSession(droppedB, hB, hB, nil, cfg)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -683,7 +699,8 @@ func TestErrTransportNotClosable(t *testing.T) {
 		io.Writer
 	}{Reader: pr, Writer: pw}
 
-	sess := NewSession(transport, newTestHandler(nil), &Config{})
+	h := newTestHandler(nil)
+	sess := NewSession(transport, h, h, nil, &Config{})
 	err := sess.Run(context.Background())
 	if !errors.Is(err, ErrTransportNotClosable) {
 		t.Errorf("err = %v, want ErrTransportNotClosable", err)

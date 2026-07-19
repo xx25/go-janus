@@ -297,7 +297,7 @@ func TestFreqHandlerRequired(t *testing.T) {
 	plain := newTestHandler(nil)
 	c1, _ := net.Pipe()
 	defer c1.Close()
-	sess := NewSession(c1, plain, &Config{SupportFreq: true})
+	sess := NewSession(c1, plain, plain, nil, &Config{SupportFreq: true})
 	err := sess.Run(context.Background())
 	if !errors.Is(err, ErrFreqHandlerRequired) {
 		t.Errorf("Run err = %v, want ErrFreqHandlerRequired", err)
@@ -324,7 +324,7 @@ var debugTrace = false
 //
 // The since cursor returned from waitForSince keeps successive scans from
 // re-matching old packets.
-func driveTxFreqScript(t *testing.T, h FileHandler, cfg *Config, body func(t *testing.T, inj *freqInjector, sinceAfterPrologue int)) error {
+func driveTxFreqScript(t *testing.T, h dualHandler, cfg *Config, body func(t *testing.T, inj *freqInjector, sinceAfterPrologue int)) error {
 	t.Helper()
 	inj := newFreqInjector(t)
 	defer inj.close()
@@ -332,7 +332,7 @@ func driveTxFreqScript(t *testing.T, h FileHandler, cfg *Config, body func(t *te
 	if cfg == nil {
 		cfg = &Config{Timeout: 200 * time.Millisecond, BrainDead: 5 * time.Second}
 	}
-	sess := NewSession(inj.sessConn, h, cfg)
+	sess := NewSession(inj.sessConn, h, h, freqOf(h), cfg)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -666,7 +666,7 @@ func TestFreqDeferredDuringInFlightOffer(t *testing.T) {
 	// Custom drive sequence.
 	inj := newFreqInjector(t)
 	defer inj.close()
-	sess := NewSession(inj.sessConn, h, cfg)
+	sess := NewSession(inj.sessConn, h, h, freqOf(h), cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	wait := runSessionAlone(t, sess, ctx)
@@ -759,7 +759,7 @@ func TestFreqDeferredDuringBlockSend(t *testing.T) {
 
 	inj := newFreqInjector(t)
 	defer inj.close()
-	sess := NewSession(inj.sessConn, h, cfg)
+	sess := NewSession(inj.sessConn, h, h, freqOf(h), cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	wait := runSessionAlone(t, sess, ctx)
@@ -842,7 +842,7 @@ func TestFreqDeferredDuringEofAck(t *testing.T) {
 
 	inj := newFreqInjector(t)
 	defer inj.close()
-	sess := NewSession(inj.sessConn, h, cfg)
+	sess := NewSession(inj.sessConn, h, h, freqOf(h), cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	wait := runSessionAlone(t, sess, ctx)
@@ -994,7 +994,7 @@ func TestFreqNakRetryExhausted(t *testing.T) {
 
 	inj := newFreqInjector(t)
 	defer inj.close()
-	sess := NewSession(inj.sessConn, h, cfg)
+	sess := NewSession(inj.sessConn, h, h, freqOf(h), cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	wait := runSessionAlone(t, sess, ctx)
@@ -1024,7 +1024,7 @@ func TestFreqNakRetryExhausted(t *testing.T) {
 
 // runBidirectionalFreq mirrors runBidirectional in loopback_test.go but works
 // with freqTestHandler on both sides. cfgA/cfgB default to SupportFreq=true.
-func runBidirectionalFreq(t *testing.T, hA, hB FileHandler, cfgA, cfgB *Config) (errA, errB error) {
+func runBidirectionalFreq(t *testing.T, hA, hB dualHandler, cfgA, cfgB *Config) (errA, errB error) {
 	t.Helper()
 	connA, connB := net.Pipe()
 	return runBidirectionalFreqWithConns(t, connA, connB, hA, hB, cfgA, cfgB)
@@ -1032,7 +1032,7 @@ func runBidirectionalFreq(t *testing.T, hA, hB FileHandler, cfgA, cfgB *Config) 
 
 // runBidirectionalFreqWithConns is the same as runBidirectionalFreq but lets
 // the caller pre-wrap the connections (e.g., with droppingTransport).
-func runBidirectionalFreqWithConns(t *testing.T, connA, connB net.Conn, hA, hB FileHandler, cfgA, cfgB *Config) (errA, errB error) {
+func runBidirectionalFreqWithConns(t *testing.T, connA, connB net.Conn, hA, hB dualHandler, cfgA, cfgB *Config) (errA, errB error) {
 	t.Helper()
 	if cfgA == nil {
 		cfgA = &Config{Originator: true, SupportFreq: true, BrainDead: 5 * time.Second, Timeout: 500 * time.Millisecond}
@@ -1041,8 +1041,8 @@ func runBidirectionalFreqWithConns(t *testing.T, connA, connB net.Conn, hA, hB F
 		cfgB = &Config{Originator: false, SupportFreq: true, BrainDead: 5 * time.Second, Timeout: 500 * time.Millisecond}
 	}
 
-	sa := NewSession(connA, hA, cfgA)
-	sb := NewSession(connB, hB, cfgB)
+	sa := NewSession(connA, hA, hA, freqOf(hA), cfgA)
+	sb := NewSession(connB, hB, hB, freqOf(hB), cfgB)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -1448,7 +1448,7 @@ func TestFreqPostHaltDropped(t *testing.T) {
 		BrainDead:   5 * time.Second,
 		SupportFreq: true,
 	}
-	sess := NewSession(inj.sessConn, h, cfg)
+	sess := NewSession(inj.sessConn, h, h, freqOf(h), cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	wait := runSessionAlone(t, sess, ctx)
@@ -1504,7 +1504,7 @@ func TestFreqXdoneResurrectionOrdering(t *testing.T) {
 		BrainDead:   5 * time.Second,
 		SupportFreq: true,
 	}
-	sess = NewSession(inj.sessConn, h, cfg)
+	sess = NewSession(inj.sessConn, h, h, freqOf(h), cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	wait := runSessionAlone(t, sess, ctx)
@@ -1584,7 +1584,7 @@ func TestFreqDeferredBeforePeerHalt(t *testing.T) {
 		BrainDead:   10 * time.Second,
 		SupportFreq: true,
 	}
-	sess := NewSession(inj.sessConn, h, cfg)
+	sess := NewSession(inj.sessConn, h, h, freqOf(h), cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	wait := runSessionAlone(t, sess, ctx)
@@ -1635,7 +1635,7 @@ func TestFreqOutgoingCapsAreEffective(t *testing.T) {
 		BrainDead:   5 * time.Second,
 		SupportFreq: true,
 	}
-	sess := NewSession(inj.sessConn, h, cfg)
+	sess := NewSession(inj.sessConn, h, h, freqOf(h), cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	wait := runSessionAlone(t, sess, ctx)

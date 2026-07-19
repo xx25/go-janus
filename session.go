@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -12,7 +13,9 @@ import (
 // drive via Run, optionally interrupt via Abort.
 type Session struct {
 	config    *Config
-	handler   FileHandler
+	send      SendHandler
+	recv      RecvHandler
+	freq      FreqHandler
 	transport io.ReadWriter
 
 	reader *transportReader
@@ -36,9 +39,17 @@ type Session struct {
 	wg sync.WaitGroup
 
 	// asyncWg tracks best-effort write goroutines (currently the
-	// post-HALT HALTACK echo) so the main Run loop can let them
-	// drain before closing the transport.
+	// post-HALT HALTACK echo). The main Run loop lets them drain for a
+	// bounded window, then poisons the writer (writeClosed) and joins
+	// them before returning, so no goroutine of ours can touch the
+	// transport after Run.
 	asyncWg sync.WaitGroup
+
+	// writeClosed, once set, makes Session.write fail fast without
+	// touching the transport. Set during Run teardown after the HALTACK
+	// drain window so a still-blocked async writer cannot emit bytes
+	// onto a transport the caller may reuse.
+	writeClosed atomic.Bool
 
 	// Caps negotiation — peerCaps is observed from any incoming
 	// FNAMEPKT or FNACKPKT carrying a caps byte.
@@ -76,13 +87,18 @@ type Session struct {
 	watchdog *time.Timer
 }
 
-// NewSession constructs a Session bound to the given transport and handler.
-// cfg may be nil — defaults are then applied.
+// NewSession constructs a Session bound to the given transport and
+// handlers. send drives the TX half (nil = nothing to offer), recv drives
+// the RX half (nil = skip all incoming files), freq serves FREQPKT
+// file requests (nil unless Config.SupportFreq). cfg may be nil —
+// defaults are then applied.
 //
 // The transport is owned by the session for the lifetime of Run. After Run
-// returns (with any error other than ErrTransportNotClosable), the
-// transport has been closed and must not be reused.
-func NewSession(transport io.ReadWriter, handler FileHandler, cfg *Config) *Session {
+// returns (with any error other than ErrTransportNotClosable or
+// ErrFreqHandlerRequired), the transport has been closed and must not be
+// reused.
+func NewSession(transport io.ReadWriter, send SendHandler, recv RecvHandler,
+	freq FreqHandler, cfg *Config) *Session {
 	c := cfg
 	if c == nil {
 		c = &Config{}
@@ -90,8 +106,37 @@ func NewSession(transport io.ReadWriter, handler FileHandler, cfg *Config) *Sess
 	c = c.defaults()
 	return &Session{
 		config:    c,
-		handler:   handler,
+		send:      send,
+		recv:      recv,
+		freq:      freq,
 		transport: transport,
+	}
+}
+
+// Direction-safe callback helpers — nil handlers are legal (see
+// NewSession) and must be inert.
+
+func (s *Session) sendFileProgress(info FileInfo, n int64) {
+	if s.send != nil {
+		s.send.FileProgress(info, n)
+	}
+}
+
+func (s *Session) sendFileCompleted(info FileInfo, n int64, err error) {
+	if s.send != nil {
+		s.send.FileCompleted(info, n, err)
+	}
+}
+
+func (s *Session) recvFileProgress(info FileInfo, n int64) {
+	if s.recv != nil {
+		s.recv.FileProgress(info, n)
+	}
+}
+
+func (s *Session) recvFileCompleted(info FileInfo, n int64, err error) {
+	if s.recv != nil {
+		s.recv.FileCompleted(info, n, err)
 	}
 }
 
@@ -111,13 +156,10 @@ func (s *Session) Run(ctx context.Context) error {
 		return ErrTransportNotClosable
 	}
 
-	// SupportFreq requires the handler to also implement FreqHandler.
-	// Refuse before any I/O so the caller is not left with a half-set-up
-	// session.
-	if s.config.SupportFreq {
-		if _, ok := s.handler.(FreqHandler); !ok {
-			return ErrFreqHandlerRequired
-		}
+	// SupportFreq requires a FreqHandler. Refuse before any I/O so the
+	// caller is not left with a half-set-up session.
+	if s.config.SupportFreq && s.freq == nil {
+		return ErrFreqHandlerRequired
 	}
 
 	s.reader = newTransportReader(s.transport)
@@ -176,9 +218,22 @@ func (s *Session) Run(ctx context.Context) error {
 	case <-time.After(haltAckDrainTimeout):
 	}
 
-	// Closing the transport is what unblocks the reader; safe to call
-	// multiple times since closers usually tolerate it.
+	// Poison the writer so an async writer that outlived the drain
+	// window fails fast instead of emitting bytes onto a transport the
+	// caller may reuse after Run returns.
+	s.writeClosed.Store(true)
+
+	// Closing the transport is what unblocks the reader (and, on real
+	// io.Closer transports, a blocked writer); safe to call multiple
+	// times since closers usually tolerate it.
 	_ = s.closer.Close()
+
+	// Join the async writers too — nothing of ours may touch the
+	// transport after Run returns. A writer blocked inside
+	// transport.Write is unblocked by the Close above (io.Closer
+	// transports) or by the caller's Config.Closer expiring the write
+	// deadline; the poison flag stops it resuming afterwards.
+	s.asyncWg.Wait()
 
 	s.wg.Wait()
 
@@ -211,11 +266,17 @@ func (s *Session) Abort() error {
 
 // write encodes one packet and sends it on the transport using the
 // negotiated CRC kind. FNAMEPKT is always CRC-16 regardless of
-// negotiation (SPEC §4.1 / pitfall #9).
+// negotiation (SPEC §4.1 / pitfall #9). Fails fast once Run's teardown
+// has poisoned the writer.
 func (s *Session) write(typ byte, payload []byte) error {
+	if s.writeClosed.Load() {
+		return errWriterClosed
+	}
 	kind := s.crcKindFor(typ)
 	return s.writer.writePacket(typ, payload, kind)
 }
+
+var errWriterClosed = errors.New("janus: session writer closed (internal)")
 
 func (s *Session) crcKindFor(typ byte) frameKind {
 	if typ == packetFNAME {
@@ -276,7 +337,18 @@ func (s *Session) readerLoop() {
 			select {
 			case <-s.abortCh:
 			default:
-				s.recordError(err)
+				// Clean-shutdown suppression: once the HALT handshake
+				// has been reached (we initiated HALT, or the peer
+				// did), the peer dropping the link is a normal end of
+				// session — think a modem hanging up right after a
+				// clean batch — not an error worth failing the
+				// session over.
+				s.doneMu.Lock()
+				shuttingDown := s.haltInit || s.peerHalted
+				s.doneMu.Unlock()
+				if !shuttingDown {
+					s.recordError(err)
+				}
 				s.triggerAbort()
 			}
 			return

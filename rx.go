@@ -56,8 +56,23 @@ func newRxWorker(s *Session) *rxWorker {
 // aborts. Drives an rpos_retry timer when waiting at a known RPOS offset:
 // if no BLKPKT arrives within Config.Timeout/2 the same-timestamp RPOSPKT
 // is resent so a lost RPOS or BLKPKT doesn't stall the file.
-func (rx *rxWorker) run(ctx context.Context) error {
-	defer rx.closeWriter(nil) // safety net — usually closed in-line
+func (rx *rxWorker) run(ctx context.Context) (err error) {
+	// Completion-on-teardown: a file mid-receive when the session comes
+	// down must not vanish from the caller's accounting. Normal
+	// completion paths close the writer in-line and nil it, so a non-nil
+	// writer here means the receive was interrupted — close it first,
+	// then fire the file's terminal callback.
+	defer func() {
+		if rx.writer == nil {
+			return
+		}
+		rx.closeWriter(nil)
+		cause := err
+		if cause == nil || errors.Is(cause, errAbort) {
+			cause = ErrSessionAborted
+		}
+		rx.sess.recvFileCompleted(rx.info, rx.totalGot, cause)
+	}()
 	for {
 		var rposRetryCh <-chan time.Time
 		var rposTimer *time.Timer
@@ -177,37 +192,53 @@ func (rx *rxWorker) handleFname(pkt packet) error {
 	// receive cleanly (would force us to send a wire offset we cannot
 	// represent).
 	if fn.Size > SafeMaxOffset || fn.Size < 0 {
-		rx.sess.handler.FileCompleted(info, 0, ErrFileTooLarge)
+		rx.sess.recvFileCompleted(info, 0, ErrFileTooLarge)
 		return rx.sess.write(packetFNACK, FnackPkt{Offset: -1, Caps: rx.sess.effectiveCaps()}.marshal())
 	}
 
-	w, offset, herr := rx.sess.handler.AcceptFile(info)
+	// A nil RecvHandler skips everything — see NewSession.
+	if rx.sess.recv == nil {
+		return rx.sess.write(packetFNACK, FnackPkt{Offset: -1, Caps: rx.sess.effectiveCaps()}.marshal())
+	}
+
+	w, offset, herr := rx.sess.recv.AcceptFile(info)
 
 	if herr == nil && w == nil {
 		// Handler contract violation.
-		rx.sess.handler.FileCompleted(info, 0, ErrHandlerContract)
+		rx.sess.recvFileCompleted(info, 0, ErrHandlerContract)
 		return rx.sess.write(packetFNACK, FnackPkt{Offset: -1, Caps: rx.sess.effectiveCaps()}.marshal())
 	}
 
 	if herr != nil {
-		// Includes ErrSkip and any other application error.
+		// Includes ErrSkip / ErrRefuseBatch and any other application
+		// error.
 		if w != nil {
 			_ = w.Close()
 		}
-		rx.sess.handler.FileCompleted(info, 0, herr)
-		return rx.sess.write(packetFNACK, FnackPkt{Offset: -1, Caps: rx.sess.effectiveCaps()}.marshal())
+		rx.sess.recvFileCompleted(info, 0, herr)
+		werr := rx.sess.write(packetFNACK, FnackPkt{Offset: -1, Caps: rx.sess.effectiveCaps()}.marshal())
+		if errors.Is(herr, ErrRefuseBatch) {
+			// Batch-fatal refusal. The FNACK(-1) is already on the
+			// wire (both writes happen sequentially on this
+			// goroutine), so initiating the HALT shutdown *now*
+			// keeps the wire ordered — this is why AcceptFile must
+			// return ErrRefuseBatch instead of calling Abort itself.
+			_ = rx.sess.Abort()
+			return errAbort
+		}
+		return werr
 	}
 
 	if offset < 0 || offset > SafeMaxOffset {
 		_ = w.Close()
-		rx.sess.handler.FileCompleted(info, 0, ErrResumeOutOfRange)
+		rx.sess.recvFileCompleted(info, 0, ErrResumeOutOfRange)
 		return rx.sess.write(packetFNACK, FnackPkt{Offset: -1, Caps: rx.sess.effectiveCaps()}.marshal())
 	}
 
 	if offset > fn.Size {
 		// Caller asked to resume past EOF — treat like a complete file.
 		_ = w.Close()
-		rx.sess.handler.FileCompleted(info, fn.Size, nil)
+		rx.sess.recvFileCompleted(info, fn.Size, nil)
 		return rx.sess.write(packetFNACK, FnackPkt{Offset: -1, Caps: rx.sess.effectiveCaps()}.marshal())
 	}
 
@@ -230,7 +261,7 @@ func (rx *rxWorker) handleFname(pkt packet) error {
 		// the announced size was 0". Send it so the TX side's xrcvEofAck
 		// wait unblocks.
 		rx.closeWriter(nil)
-		rx.sess.handler.FileCompleted(info, fn.Size, nil)
+		rx.sess.recvFileCompleted(info, fn.Size, nil)
 		return rx.sess.write(packetEOFACK, nil)
 	}
 
@@ -280,7 +311,7 @@ func (rx *rxWorker) handleBlk(pkt packet) error {
 	if _, err := rx.writer.Write(bp.Data); err != nil {
 		// I/O failure on the destination is fatal for this file.
 		rx.closeWriter(err)
-		rx.sess.handler.FileCompleted(rx.info, rx.totalGot, err)
+		rx.sess.recvFileCompleted(rx.info, rx.totalGot, err)
 		// Tell the peer we don't want any more by sending a RPOS to
 		// the EOF position — but the cleanest recovery is to abort the
 		// whole session, since we can't keep up.
@@ -297,12 +328,12 @@ func (rx *rxWorker) handleBlk(pkt packet) error {
 	// Clear RPOS dedup state — we made progress.
 	rx.haveLastRpos = false
 
-	rx.sess.handler.FileProgress(rx.info, rx.totalGot)
+	rx.sess.recvFileProgress(rx.info, rx.totalGot)
 
 	if rx.totalGot >= rx.info.Size {
 		// File complete.
 		rx.closeWriter(nil)
-		rx.sess.handler.FileCompleted(rx.info, rx.totalGot, nil)
+		rx.sess.recvFileCompleted(rx.info, rx.totalGot, nil)
 		if err := rx.sess.write(packetEOFACK, nil); err != nil {
 			return err
 		}
@@ -338,12 +369,12 @@ func (rx *rxWorker) handleEOBFname() error {
 		return noFreq()
 	}
 
-	// W1.2 — local must support FREQ and the handler must implement
-	// FreqHandler. The Run-time precondition guarantees these go
-	// together when SupportFreq=true, but we keep the defensive check
-	// so a misconfigured SupportFreq=false caller never accidentally
-	// issues a FREQ.
-	freqHandler, _ := rx.sess.handler.(FreqHandler)
+	// W1.2 — local must support FREQ and a FreqHandler must exist. The
+	// Run-time precondition guarantees these go together when
+	// SupportFreq=true, but we keep the defensive check so a
+	// misconfigured SupportFreq=false caller never accidentally issues
+	// a FREQ.
+	freqHandler := rx.sess.freq
 	if !rx.sess.config.SupportFreq || freqHandler == nil {
 		return noFreq()
 	}
@@ -391,8 +422,8 @@ func (rx *rxWorker) handleFreqNak() error {
 	denied := rx.pendingReqName
 	rx.pendingReqName = ""
 	rx.pendingReqCaps = 0
-	if fh, ok := rx.sess.handler.(FreqHandler); ok {
-		fh.RequestDenied(denied)
+	if rx.sess.freq != nil {
+		rx.sess.freq.RequestDenied(denied)
 	}
 	return rx.sess.write(packetFRNAKACK, nil)
 }

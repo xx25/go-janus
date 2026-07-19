@@ -12,10 +12,20 @@ import (
 
 // Public sentinel errors. See PLAN.md "Public sentinels".
 var (
-	// ErrSkip is returned by FileHandler.AcceptFile to refuse a single
+	// ErrSkip is returned by RecvHandler.AcceptFile to refuse a single
 	// incoming file. The library answers FNACKPKT(-1) on the wire; the
 	// batch continues with the next FNAMEPKT.
 	ErrSkip = errors.New("janus: skip file")
+
+	// ErrRefuseBatch is returned by RecvHandler.AcceptFile to refuse the
+	// offered file AND terminate the whole session. The library answers
+	// FNACKPKT(-1) on the wire first, then initiates the HALT shutdown —
+	// in that order, so the refusal reaches the peer before the session
+	// comes down. Run returns ErrSessionAborted. Callers that need a
+	// batch-fatal refusal must use this instead of calling Session.Abort
+	// from inside AcceptFile: Abort writes HALTPKT immediately, which
+	// would put a data packet (the FNACK) on the wire after HALT.
+	ErrRefuseBatch = errors.New("janus: refuse file and abort batch")
 
 	// ErrTransportNotClosable is returned by Session.Run when neither the
 	// transport implements io.Closer nor Config.Closer is supplied.
@@ -23,20 +33,23 @@ var (
 	// is touched, so the caller still owns the transport.
 	ErrTransportNotClosable = errors.New("janus: transport is not closable")
 
-	// ErrFileTooLarge is delivered to FileHandler.FileCompleted when a
-	// FileOffer.Size exceeds Config.MaxFileSize (default 0x7FFFFFFE).
-	// The file is never sent on the wire.
+	// ErrFileTooLarge is delivered to FileCompleted (on whichever side
+	// rejected the file) when a FileOffer.Size or announced incoming size
+	// exceeds Config.MaxFileSize (default 0x7FFFFFFE). The file is never
+	// transferred on the wire.
 	ErrFileTooLarge = errors.New("janus: file size exceeds 0x7FFFFFFE")
 
-	// ErrResumeOutOfRange is delivered to FileHandler.FileCompleted when
-	// AcceptFile returns a resume offset outside [0, 0x7FFFFFFE]. The
-	// library answers FNACKPKT(-1) on the wire; the batch continues.
+	// ErrResumeOutOfRange is delivered to FileCompleted when a resume
+	// offset falls outside [0, 0x7FFFFFFE] (RecvHandler.AcceptFile
+	// returned one, or the peer requested one). The library answers
+	// FNACKPKT(-1) on the wire; the batch continues.
 	ErrResumeOutOfRange = errors.New("janus: resume offset outside [0, 0x7FFFFFFE]")
 
-	// ErrHandlerContract is delivered to FileHandler.FileCompleted when
-	// AcceptFile returns (nil, _, nil) — a handler must return either a
-	// non-nil io.WriteCloser or a non-nil error. The library answers
-	// FNACKPKT(-1) on the wire; the batch continues.
+	// ErrHandlerContract is delivered to FileCompleted when a handler
+	// violates its contract — RecvHandler.AcceptFile returned
+	// (nil, _, nil), or a FileOffer carried a nil Reader. The library
+	// answers FNACKPKT(-1) on the wire (receive side) or drops the offer
+	// locally (send side); the batch continues.
 	ErrHandlerContract = errors.New("janus: handler returned nil writer with nil error")
 
 	// ErrBrainDead is returned by Run when the brain_dead watchdog
@@ -52,16 +65,16 @@ var (
 	// that wish to surface the cause themselves via the Session API.
 	ErrPeerHalt = errors.New("janus: peer halted")
 
-	// ErrMaxRetries is delivered to FileHandler.FileCompleted when a
+	// ErrMaxRetries is delivered to SendHandler.FileCompleted when a
 	// TX-side retransmission of FNAMEPKT or BLKPKT exceeds
 	// Config.MaxRetries with no acknowledgement.
 	ErrMaxRetries = errors.New("janus: retransmit limit exceeded")
 
 	// ErrFreqHandlerRequired is returned by Session.Run at startup when
-	// Config.SupportFreq is true but the supplied FileHandler does not
-	// also implement FreqHandler. Advertising JCAP_FREQ without a way
-	// to satisfy or originate requests is a configuration error.
-	ErrFreqHandlerRequired = errors.New("janus: Config.SupportFreq=true requires the FileHandler to implement FreqHandler")
+	// Config.SupportFreq is true but no FreqHandler was supplied to
+	// NewSession. Advertising JCAP_FREQ without a way to satisfy or
+	// originate requests is a configuration error.
+	ErrFreqHandlerRequired = errors.New("janus: Config.SupportFreq=true requires a non-nil FreqHandler")
 )
 
 // FileOffer describes one file the sender wants to push to the peer.
@@ -74,6 +87,13 @@ type FileOffer struct {
 	ModTime time.Time
 	Mode    uint32
 	Reader  io.Reader
+
+	// Close, if non-nil, releases the resources backing Reader. The
+	// library invokes it exactly once per offer handed to it, on every
+	// path: after the offer's FileCompleted when the transfer started or
+	// was rejected, or during session teardown for offers that never
+	// reached the wire (e.g. FREQ-resolved offers still queued at abort).
+	Close func() error
 }
 
 // FileInfo describes an incoming file (parsed from FNAMEPKT).
@@ -84,22 +104,45 @@ type FileInfo struct {
 	Mode    uint32
 }
 
-// FileHandler is the application callback interface. The same handler is
-// used by both halves of a bidirectional session.
-type FileHandler interface {
+// SendHandler is the application callback interface for the TX half of a
+// session. All three methods are invoked from the session's TX goroutine.
+// A nil SendHandler at NewSession means "nothing to send" — the library
+// emits an end-of-batch FNAMEPKT immediately (FREQ-resolved offers, which
+// also flow through TX, then have their callbacks dropped).
+type SendHandler interface {
 	// NextFile returns the next file to send, or nil when the local TX
 	// batch is finished. It will be called repeatedly until it returns
 	// nil — at that point the library emits an end-of-batch FNAMEPKT.
 	NextFile() *FileOffer
 
+	// FileProgress is called periodically during transfer with the
+	// current byte count. The library makes no guarantee about cadence.
+	FileProgress(info FileInfo, bytesTransferred int64)
+
+	// FileCompleted is invoked exactly once per outbound file when its
+	// transfer ends — on every path, including session teardown while
+	// the file was mid-flight (err is then ErrSessionAborted or the
+	// fatal error). err is nil on success.
+	FileCompleted(info FileInfo, bytesTransferred int64, err error)
+}
+
+// RecvHandler is the application callback interface for the RX half of a
+// session. All three methods are invoked from the session's RX goroutine.
+// A nil RecvHandler at NewSession means every incoming file is skipped
+// with FNACKPKT(-1). NOTE: unlike a non-destructive defer, a Janus skip
+// tells the peer not to retry — the peer will treat skipped files as
+// handled.
+type RecvHandler interface {
 	// AcceptFile is invoked for every incoming file. The handler returns
-	//   (writer, offset, nil)         -- accept, resume at offset
-	//   (nil,    0,      ErrSkip)     -- refuse this one file
-	//   (_,      _,      err)         -- refuse with a custom error
+	//   (writer, offset, nil)             -- accept, resume at offset
+	//   (nil,    0,      ErrSkip)         -- refuse this one file
+	//   (nil,    0,      ErrRefuseBatch)  -- refuse file AND end session
+	//   (_,      _,      err)             -- refuse with a custom error
 	//
-	// On any non-nil error (including ErrSkip) the library answers
-	// FNACKPKT(-1) on the wire; the batch continues. Custom errors are
-	// surfaced verbatim via FileCompleted.
+	// On any non-nil error the library answers FNACKPKT(-1) on the wire;
+	// with ErrRefuseBatch it then initiates the HALT shutdown, otherwise
+	// the batch continues. Custom errors are surfaced verbatim via
+	// FileCompleted.
 	//
 	// SECURITY: incoming filenames are untrusted. Call SanitizeFilename
 	// before using info.Name as a path component.
@@ -109,17 +152,19 @@ type FileHandler interface {
 	// current byte count. The library makes no guarantee about cadence.
 	FileProgress(info FileInfo, bytesTransferred int64)
 
-	// FileCompleted is invoked exactly once per file (in either
-	// direction) when the transfer ends. err is nil on success.
+	// FileCompleted is invoked exactly once per incoming file that was
+	// offered, when its transfer ends — on every path, including session
+	// teardown while the file was mid-receive (the writer is closed
+	// first; err is then ErrSessionAborted or the fatal error). err is
+	// nil on success.
 	FileCompleted(info FileInfo, bytesTransferred int64, err error)
 }
 
-// FreqHandler is the optional extension of FileHandler that enables
-// FREQPKT (file-request) support. A FileHandler that also implements
-// FreqHandler will be queried for outgoing requests and asked to resolve
-// incoming ones. Session.Run returns ErrFreqHandlerRequired when
-// Config.SupportFreq is true but the supplied FileHandler does not also
-// implement FreqHandler.
+// FreqHandler enables FREQPKT (file-request) support. It is supplied to
+// NewSession as its own argument; Session.Run returns
+// ErrFreqHandlerRequired when Config.SupportFreq is true but the
+// FreqHandler is nil. Callbacks for FREQ-resolved outbound files flow
+// through the SendHandler like any other offer.
 type FreqHandler interface {
 	// NextRequest returns the next filename the local side wants to
 	// request from the peer, or "" when no more requests are pending.

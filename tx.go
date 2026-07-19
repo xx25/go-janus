@@ -121,14 +121,57 @@ func newTxWorker(s *Session) *txWorker {
 		minBlklen:  s.config.MinBlockSize,
 		blklen:     initial,
 		goodNeeded: defaultGoodNeeded,
+		// A nil SendHandler means "nothing to offer" — behave as if
+		// NextFile had already returned nil.
+		normalBatchExhausted: s.send == nil,
 	}
+}
+
+// completeCurrent fires FileCompleted for the in-flight offer and closes
+// it. No-op when no offer is in flight. tx.offer is nilled before the
+// callback so re-entrant paths cannot double-complete; closeOffer's
+// nil-once semantics guarantee Close runs exactly once.
+func (tx *txWorker) completeCurrent(n int64, err error) {
+	if tx.offer == nil {
+		return
+	}
+	o := tx.offer
+	tx.offer = nil
+	tx.sess.sendFileCompleted(tx.info, n, err)
+	closeOffer(o)
+}
+
+// closeOffer invokes o.Close exactly once (nil-safe on both o and Close).
+func closeOffer(o *FileOffer) {
+	if o == nil || o.Close == nil {
+		return
+	}
+	c := o.Close
+	o.Close = nil
+	_ = c()
 }
 
 // run drives the TX state machine until the session aborts. With FREQ
 // support, xdone is no longer a terminal state — it is an idle wait that
 // an incoming FREQ can resurrect into xsendFname / xsendFreqNak.
 // Goroutine exit happens only via ctx cancellation or session abort.
-func (tx *txWorker) run(ctx context.Context) error {
+func (tx *txWorker) run(ctx context.Context) (err error) {
+	// Completion-on-teardown: an in-flight offer must not vanish from
+	// the caller's accounting, and every offer handed to the library
+	// must have its Close run. Normal completion paths nil tx.offer, so
+	// anything still set here was interrupted — teardown, cancellation,
+	// or a fatal write-error return.
+	defer func() {
+		cause := err
+		if cause == nil || errors.Is(cause, errAbort) {
+			cause = ErrSessionAborted
+		}
+		tx.completeCurrent(tx.txPos, cause)
+		for _, o := range tx.pendingOffers {
+			closeOffer(o)
+		}
+		tx.pendingOffers = nil
+	}()
 	for {
 		select {
 		case <-ctx.Done():
@@ -249,7 +292,7 @@ func (tx *txWorker) doSendFname(_ context.Context) error {
 
 	// (4) Normal-batch offer, if the caller still has any.
 	if !tx.normalBatchExhausted {
-		offer := tx.sess.handler.NextFile()
+		offer := tx.sess.send.NextFile()
 		if offer != nil {
 			return tx.sendOfferFname(offer)
 		}
@@ -279,14 +322,12 @@ func (tx *txWorker) sendOfferFname(offer *FileOffer) error {
 	// callers haven't been through that filter.
 	if tx.offer.Size < 0 || tx.offer.Size > tx.sess.config.MaxFileSize {
 		tx.info = offerToInfo(tx.offer)
-		tx.sess.handler.FileCompleted(tx.info, 0, ErrFileTooLarge)
-		tx.offer = nil
+		tx.completeCurrent(0, ErrFileTooLarge)
 		return nil
 	}
 	if tx.offer.Reader == nil {
 		tx.info = offerToInfo(tx.offer)
-		tx.sess.handler.FileCompleted(tx.info, 0, ErrHandlerContract)
-		tx.offer = nil
+		tx.completeCurrent(0, ErrHandlerContract)
 		return nil
 	}
 
@@ -298,6 +339,10 @@ func (tx *txWorker) sendOfferFname(offer *FileOffer) error {
 		tx.seeker = nil
 	}
 	tx.fileSize = tx.offer.Size
+	// Baseline until the FNACK round-trip sets the real start offset —
+	// keeps the teardown completion's byte count sane for a file whose
+	// transfer never started.
+	tx.txPos = 0
 
 	fn := FnamePkt{
 		Name:  SanitizeFilename(tx.offer.Name), // never send a path component
@@ -335,10 +380,7 @@ func (tx *txWorker) doRecvFnack(ctx context.Context) error {
 			// sync receiver — the duplicate-FNAME-while-receiving
 			// handler in rx.go would echo FNACK(old offset) and our
 			// next file's blocks could land in the wrong writer.
-			if tx.offer != nil {
-				tx.sess.handler.FileCompleted(tx.info, 0, ErrMaxRetries)
-				tx.offer = nil
-			}
+			tx.completeCurrent(0, ErrMaxRetries)
 			return ErrMaxRetries
 		}
 		// Retransmit byte-identical FNAMEPKT.
@@ -365,16 +407,14 @@ func (tx *txWorker) doRecvFnack(ctx context.Context) error {
 
 		if fn.Offset < 0 {
 			// Peer skipped this file.
-			tx.sess.handler.FileCompleted(tx.info, 0, ErrSkip)
-			tx.offer = nil
+			tx.completeCurrent(0, ErrSkip)
 			tx.state = xsendFname
 			return nil
 		}
 
 		if fn.Offset > tx.fileSize {
 			// Peer asked to resume past EOF — treat as skip.
-			tx.sess.handler.FileCompleted(tx.info, 0, ErrResumeOutOfRange)
-			tx.offer = nil
+			tx.completeCurrent(0, ErrResumeOutOfRange)
 			tx.state = xsendFname
 			return nil
 		}
@@ -382,8 +422,7 @@ func (tx *txWorker) doRecvFnack(ctx context.Context) error {
 		if fn.Offset == tx.fileSize && tx.fileSize > 0 {
 			// Peer already has the whole file. Don't send anything,
 			// don't wait for EOFACKPKT — there's nothing to ack.
-			tx.sess.handler.FileCompleted(tx.info, 0, nil)
-			tx.offer = nil
+			tx.completeCurrent(0, nil)
 			tx.state = xsendFname
 			return nil
 		}
@@ -392,14 +431,12 @@ func (tx *txWorker) doRecvFnack(ctx context.Context) error {
 		if fn.Offset > 0 {
 			if tx.seeker == nil {
 				// Source isn't seekable; we can't honour the resume.
-				tx.sess.handler.FileCompleted(tx.info, 0, errors.New("janus: resume requested but reader is not io.Seeker"))
-				tx.offer = nil
+				tx.completeCurrent(0, errors.New("janus: resume requested but reader is not io.Seeker"))
 				tx.state = xsendFname
 				return nil
 			}
 			if _, err := tx.seeker.Seek(fn.Offset, io.SeekStart); err != nil {
-				tx.sess.handler.FileCompleted(tx.info, 0, fmt.Errorf("janus: seek %d: %w", fn.Offset, err))
-				tx.offer = nil
+				tx.completeCurrent(0, fmt.Errorf("janus: seek %d: %w", fn.Offset, err))
 				tx.state = xsendFname
 				return nil
 			}
@@ -485,8 +522,7 @@ func (tx *txWorker) doSendBlk(ctx context.Context) error {
 	}
 	if err != nil && err != io.ErrUnexpectedEOF {
 		// I/O error on the source — fail this file.
-		tx.sess.handler.FileCompleted(tx.info, tx.txPos, err)
-		tx.offer = nil
+		tx.completeCurrent(tx.txPos, err)
 		tx.state = xsendFname
 		return nil
 	}
@@ -498,7 +534,7 @@ func (tx *txWorker) doSendBlk(ctx context.Context) error {
 
 	tx.txPos += int64(n)
 	tx.eofackRetries = 0
-	tx.sess.handler.FileProgress(tx.info, tx.txPos)
+	tx.sess.sendFileProgress(tx.info, tx.txPos)
 	tx.sess.watchdogProgress() // qico:166 — XSENDBLK is the TX forward-progress event
 
 	// Block-size growth — see SPEC §7.
@@ -541,8 +577,7 @@ func (tx *txWorker) doRecvEofAck(ctx context.Context) error {
 			// Session-fatal — see the matching comment in doRecvFnack.
 			// Moving on to the next file would write its data into the
 			// peer's still-open RRCVBLK writer.
-			tx.sess.handler.FileCompleted(tx.info, tx.txPos, ErrMaxRetries)
-			tx.offer = nil
+			tx.completeCurrent(tx.txPos, ErrMaxRetries)
 			return ErrMaxRetries
 		}
 		if tx.lastBlkPayload != nil {
@@ -554,8 +589,7 @@ func (tx *txWorker) doRecvEofAck(ctx context.Context) error {
 
 	switch pkt.typ {
 	case packetEOFACK:
-		tx.sess.handler.FileCompleted(tx.info, tx.txPos, nil)
-		tx.offer = nil
+		tx.completeCurrent(tx.txPos, nil)
 		tx.state = xsendFname
 		return nil
 
@@ -604,8 +638,7 @@ func (tx *txWorker) handleAsyncPkt(pkt packet) error {
 	case packetEOFACK:
 		// Peer says they've got the whole file already. Skip ahead.
 		if tx.offer != nil {
-			tx.sess.handler.FileCompleted(tx.info, tx.txPos, nil)
-			tx.offer = nil
+			tx.completeCurrent(tx.txPos, nil)
 			tx.state = xsendFname
 		}
 		return nil
@@ -655,22 +688,19 @@ func (tx *txWorker) handleRpos(pkt packet) error {
 	target := int64(rp.Offset)
 	if target < 0 || target > tx.fileSize {
 		// Bogus RPOS — best we can do is skip the file.
-		tx.sess.handler.FileCompleted(tx.info, tx.txPos, ErrResumeOutOfRange)
-		tx.offer = nil
+		tx.completeCurrent(tx.txPos, ErrResumeOutOfRange)
 		tx.state = xsendFname
 		return nil
 	}
 
 	if tx.seeker == nil {
 		// Can't honour RPOS without a seekable source — fail the file.
-		tx.sess.handler.FileCompleted(tx.info, tx.txPos, errors.New("janus: RPOS requires io.Seeker"))
-		tx.offer = nil
+		tx.completeCurrent(tx.txPos, errors.New("janus: RPOS requires io.Seeker"))
 		tx.state = xsendFname
 		return nil
 	}
 	if _, err := tx.seeker.Seek(target, io.SeekStart); err != nil {
-		tx.sess.handler.FileCompleted(tx.info, tx.txPos, fmt.Errorf("janus: seek %d: %w", target, err))
-		tx.offer = nil
+		tx.completeCurrent(tx.txPos, fmt.Errorf("janus: seek %d: %w", target, err))
 		tx.state = xsendFname
 		return nil
 	}
@@ -849,9 +879,8 @@ func (tx *txWorker) serveFreq(freq FreqPkt) bool {
 	}
 	tx.lastFreqName = freq.Name
 
-	// Either FREQ wasn't advertised or the handler doesn't implement
-	// FreqHandler — NAK.
-	freqHandler, _ := tx.sess.handler.(FreqHandler)
+	// Either FREQ wasn't advertised or no FreqHandler was supplied — NAK.
+	freqHandler := tx.sess.freq
 	if !tx.sess.config.SupportFreq || freqHandler == nil {
 		tx.state = xsendFreqNak
 		return true
@@ -870,11 +899,13 @@ func (tx *txWorker) serveFreq(freq FreqPkt) bool {
 			continue
 		}
 		if o.Size < 0 || o.Size > tx.sess.config.MaxFileSize {
-			tx.sess.handler.FileCompleted(offerToInfo(o), 0, ErrFileTooLarge)
+			tx.sess.sendFileCompleted(offerToInfo(o), 0, ErrFileTooLarge)
+			closeOffer(o)
 			continue
 		}
 		if o.Reader == nil {
-			tx.sess.handler.FileCompleted(offerToInfo(o), 0, ErrHandlerContract)
+			tx.sess.sendFileCompleted(offerToInfo(o), 0, ErrHandlerContract)
+			closeOffer(o)
 			continue
 		}
 		validated = append(validated, o)
@@ -908,6 +939,20 @@ func (tx *txWorker) recvPacket(ctx context.Context) (packet, error) {
 // (zero, false, nil) if d elapses with no packet. Used by doRecvFnack /
 // doRecvEofAck to implement xmit_retry.
 func (tx *txWorker) recvPacketTimeout(ctx context.Context, d time.Duration) (packet, bool, error) {
+	// Prefer an already-queued packet over a concurrent abort: when the
+	// peer's last data packet and its HALT race into the session (e.g.
+	// the FNACK(-1)+HALT pair an ErrRefuseBatch peer emits), the Go
+	// select below would drop the queued packet nondeterministically.
+	// The run loop re-checks abortCh at its top, so this consumes at
+	// most one packet per iteration during shutdown.
+	select {
+	case pkt, ok := <-tx.sess.txPktCh:
+		if !ok {
+			return packet{}, false, io.EOF
+		}
+		return pkt, true, nil
+	default:
+	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
