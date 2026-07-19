@@ -216,17 +216,17 @@ func (rx *rxWorker) handleFname(pkt packet) error {
 			_ = w.Close()
 		}
 		rx.sess.recvFileCompleted(info, 0, herr)
-		werr := rx.sess.write(packetFNACK, FnackPkt{Offset: -1, Caps: rx.sess.effectiveCaps()}.marshal())
 		if errors.Is(herr, ErrRefuseBatch) {
-			// Batch-fatal refusal. The FNACK(-1) is already on the
-			// wire (both writes happen sequentially on this
-			// goroutine), so initiating the HALT shutdown *now*
-			// keeps the wire ordered — this is why AcceptFile must
-			// return ErrRefuseBatch instead of calling Abort itself.
+			// Batch-fatal refusal: send NO FNACK for the refused
+			// file — HALT alone. FNACK(-1) means "skip: count this
+			// file handled" and the peer would clear its queue row;
+			// leaving the offer unacknowledged makes the peer's
+			// in-flight file end via its abort teardown instead —
+			// aborted and requeued, the RefuseRN semantics.
 			_ = rx.sess.Abort()
 			return errAbort
 		}
-		return werr
+		return rx.sess.write(packetFNACK, FnackPkt{Offset: -1, Caps: rx.sess.effectiveCaps()}.marshal())
 	}
 
 	if offset < 0 || offset > SafeMaxOffset {

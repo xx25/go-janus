@@ -18,13 +18,14 @@ var (
 	ErrSkip = errors.New("janus: skip file")
 
 	// ErrRefuseBatch is returned by RecvHandler.AcceptFile to refuse the
-	// offered file AND terminate the whole session. The library answers
-	// FNACKPKT(-1) on the wire first, then initiates the HALT shutdown —
-	// in that order, so the refusal reaches the peer before the session
-	// comes down. Run returns ErrSessionAborted. Callers that need a
-	// batch-fatal refusal must use this instead of calling Session.Abort
-	// from inside AcceptFile: Abort writes HALTPKT immediately, which
-	// would put a data packet (the FNACK) on the wire after HALT.
+	// offered file AND terminate the whole session, non-destructively
+	// for the peer's queue: the library sends NO FNACKPKT for the
+	// refused file (FNACKPKT(-1) would mean "skip — count it handled"
+	// and the peer would clear the file), it just initiates the HALT
+	// shutdown. The peer's in-flight offer then ends via its abort
+	// teardown — aborted and requeued for a later session. Run returns
+	// ErrSessionAborted. Use this instead of calling Session.Abort from
+	// inside AcceptFile so the library controls the shutdown sequence.
 	ErrRefuseBatch = errors.New("janus: refuse file and abort batch")
 
 	// ErrTransportNotClosable is returned by Session.Run when neither the

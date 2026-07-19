@@ -158,7 +158,7 @@ func (h *refusingHandler) AcceptFile(FileInfo) (io.WriteCloser, int64, error) {
 	return nil, 0, ErrRefuseBatch
 }
 
-func TestRefuseBatchOrdersFnackBeforeHalt(t *testing.T) {
+func TestRefuseBatchHaltsWithoutFnack(t *testing.T) {
 	inj := newFreqInjector(t)
 	defer inj.close()
 
@@ -173,13 +173,15 @@ func TestRefuseBatchOrdersFnackBeforeHalt(t *testing.T) {
 		Name: "refuse.me", Size: 10, Mtime: 1700000000, Mode: 0644,
 	}.marshal(), frame16)
 
-	// The refusal must reach the wire as FNACK(-1) *before* HALT.
-	fnack, since := inj.waitForSince(t, 5*time.Second, 0, packetFNACK)
-	fn, err := parseFnackPkt(fnack.payload)
-	if err != nil || fn.Offset >= 0 {
-		t.Errorf("refusal FNACK = %+v (err %v), want Offset -1", fn, err)
+	// The refusal must reach the wire as HALT with NO FNACK for the
+	// refused file: FNACK(-1) would mean "skip — count it handled" and
+	// the peer would clear its queue row (silent data loss); the
+	// unacknowledged offer instead ends via the peer's abort teardown,
+	// requeued.
+	_, _ = inj.waitForSince(t, 5*time.Second, 0, packetHALT)
+	if n := inj.countSince(packetFNACK, 0); n != 0 {
+		t.Errorf("captured %d FNACK(s) for a batch-fatal refusal, want none", n)
 	}
-	_, _ = inj.waitForSince(t, 5*time.Second, since, packetHALT)
 
 	if err := wait(); !errors.Is(err, ErrSessionAborted) {
 		t.Errorf("Run err = %v, want ErrSessionAborted", err)
